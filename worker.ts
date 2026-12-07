@@ -1,0 +1,696 @@
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
+import type {
+  AdapterId,
+  DetectedIntent,
+  GroundingSource,
+  ModelAdapterInfo,
+  ModuleId,
+  RoutePlan,
+  RoutingPriority,
+  ServiceMode,
+} from "./src/types.ts";
+
+export interface Env {
+  GEMINI_API_KEY: string;
+  ASSETS?: {
+    fetch: (request: Request) => Promise<Response>;
+  };
+}
+
+interface RouteRequestBody {
+  prompt: string;
+  mode?: ServiceMode;
+  priority?: RoutingPriority;
+  manualAdapterId?: AdapterId | null;
+  enableValidator?: boolean;
+  enableMemory?: boolean;
+  memoryContext?: string[];
+  plan?: RoutePlan;
+}
+
+const ADAPTER_REGISTRY: Record<AdapterId, ModelAdapterInfo> = {
+  "adapter-flash-lite": {
+    id: "adapter-flash-lite",
+    displayName: "Gemini 3.1 Flash Lite",
+    providerLabel: "Google Gemini · Lite Adapter",
+    role: "Экономия и мгновенные ответы",
+    costPer1MTokensIn: 0.075,
+    costPer1MTokensOut: 0.3,
+    speedTier: "Мгновенная",
+  },
+  "adapter-hydrogen-core": {
+    id: "adapter-hydrogen-core",
+    displayName: "Gemini 4 Hydrogen",
+    providerLabel: "Google Gemini · Core Adapter",
+    role: "Универсальный баланс качества и скорости",
+    costPer1MTokensIn: 0.15,
+    costPer1MTokensOut: 0.6,
+    speedTier: "Сбалансированная",
+  },
+  "adapter-hydrogen-deep": {
+    id: "adapter-hydrogen-deep",
+    displayName: "Gemini 4 Hydrogen (Deep Thinking)",
+    providerLabel: "Google Gemini · Reasoning Adapter",
+    role: "Код, архитектура, игры и сложная логика",
+    costPer1MTokensIn: 0.15,
+    costPer1MTokensOut: 0.6,
+    speedTier: "Глубокая",
+  },
+  "adapter-multi-agent": {
+    id: "adapter-multi-agent",
+    displayName: "Multi-Agent Team (Brain · Creator · Validator)",
+    providerLabel: "iField Orchestrator · Multi-Model",
+    role: "Командная разработка с независимой проверкой",
+    costPer1MTokensIn: 0.15,
+    costPer1MTokensOut: 0.6,
+    speedTier: "Глубокая",
+  },
+};
+
+function getAiClient(env: Env): GoogleGenAI {
+  if (!env.GEMINI_API_KEY) {
+    throw new Error("Секрет GEMINI_API_KEY не настроен в переменных Cloudflare Worker.");
+  }
+  return new GoogleGenAI({
+    apiKey: env.GEMINI_API_KEY,
+    httpOptions: {
+      headers: {
+        "User-Agent": "aistudio-build",
+      },
+    },
+  });
+}
+
+function calcCostUsd(adapterId: AdapterId, inputTokens: number, outputTokens: number): number {
+  const adapter = ADAPTER_REGISTRY[adapterId] ?? ADAPTER_REGISTRY["adapter-hydrogen-core"];
+  const inCost = (inputTokens / 1_000_000) * adapter.costPer1MTokensIn;
+  const outCost = (outputTokens / 1_000_000) * adapter.costPer1MTokensOut;
+  return Number((inCost + outCost).toFixed(6));
+}
+
+function sanitizeSvg(rawSvg: string): string {
+  const cleaned = rawSvg
+    .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, "")
+    .replace(/\son[a-z]+\s*=\s*(['"])[\s\S]*?\1/gi, "")
+    .replace(/javascript:/gi, "");
+  if (cleaned.includes("<svg")) {
+    return cleaned;
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#064e3b"/><stop offset="100%" stop-color="#0f172a"/></linearGradient></defs><rect width="800" height="500" fill="url(#g)"/><circle cx="400" cy="250" r="120" fill="none" stroke="#10b981" stroke-width="2" opacity="0.6"/></svg>`;
+}
+
+function extractHtmlBlock(markdownText: string): string | null {
+  const htmlMatch = markdownText.match(/```html\s*([\s\S]*?)```/i);
+  return htmlMatch?.[1]?.trim() || null;
+}
+
+function stripCodeBlockForSummary(markdownText: string): string {
+  return markdownText.replace(/```html\s*[\s\S]*?```/gi, "").trim();
+}
+
+function jsonResponse(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8" },
+  });
+}
+
+async function buildRoutePlan(ai: GoogleGenAI, body: RouteRequestBody): Promise<RoutePlan> {
+  const prompt = body.prompt.trim();
+  const mode: ServiceMode = body.mode ?? "auto";
+  const priority: RoutingPriority = body.priority ?? "balanced";
+
+  const classifierPrompt = [
+    `Проанализируй пользовательский запрос для умного ИИ-маршрутизатора iField ONE.`,
+    `Выбранный режим интерфейса: ${mode}.`,
+    `Приоритет пользователя: ${priority}.`,
+    `Запрос пользователя: """${prompt}"""`,
+    `Определи detectedIntent, complexity, useMultiAgent, useSearchGrounding, recommendedAdapterId, reasoning (на русском), estimatedOutputTokens.`,
+  ].join("\n");
+
+  const response = await ai.models.generateContent({
+    model: "gemini-3.1-flash-lite",
+    contents: classifierPrompt,
+    config: {
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          detectedIntent: {
+            type: Type.STRING,
+            enum: ["chat", "code", "game", "music", "visual", "research"],
+          },
+          complexity: {
+            type: Type.STRING,
+            enum: ["simple", "standard", "complex"],
+          },
+          useMultiAgent: { type: Type.BOOLEAN },
+          useSearchGrounding: { type: Type.BOOLEAN },
+          recommendedAdapterId: {
+            type: Type.STRING,
+            enum: [
+              "adapter-flash-lite",
+              "adapter-hydrogen-core",
+              "adapter-hydrogen-deep",
+              "adapter-multi-agent",
+            ],
+          },
+          reasoning: { type: Type.STRING },
+          estimatedOutputTokens: { type: Type.INTEGER },
+        },
+        required: [
+          "detectedIntent",
+          "complexity",
+          "useMultiAgent",
+          "useSearchGrounding",
+          "recommendedAdapterId",
+          "reasoning",
+          "estimatedOutputTokens",
+        ],
+      },
+    },
+  });
+
+  const parsed = JSON.parse(response.text || "{}") as {
+    detectedIntent: DetectedIntent;
+    complexity: "simple" | "standard" | "complex";
+    useMultiAgent: boolean;
+    useSearchGrounding: boolean;
+    recommendedAdapterId: AdapterId;
+    reasoning: string;
+    estimatedOutputTokens: number;
+  };
+
+  let detectedIntent: DetectedIntent = parsed.detectedIntent || "chat";
+  if (mode === "music") detectedIntent = "music";
+  if (mode === "visual") detectedIntent = "visual";
+  if (mode === "research") detectedIntent = "research";
+  if (mode === "code" && detectedIntent !== "game") detectedIntent = "code";
+
+  let useSearchGrounding = Boolean(parsed.useSearchGrounding);
+  if (mode === "research") useSearchGrounding = true;
+  if (priority === "privacy") useSearchGrounding = false;
+
+  let recommendedAdapterId: AdapterId = parsed.recommendedAdapterId || "adapter-hydrogen-core";
+  if (priority === "quality" && recommendedAdapterId === "adapter-flash-lite") {
+    recommendedAdapterId = "adapter-hydrogen-core";
+  }
+
+  const activeAdapterId: AdapterId = body.manualAdapterId ?? recommendedAdapterId;
+  const useMultiAgent =
+    activeAdapterId === "adapter-multi-agent" ||
+    (body.manualAdapterId == null && (parsed.useMultiAgent || detectedIntent === "game"));
+
+  const pipelineSteps: ModuleId[] = ["brain"];
+  if (useSearchGrounding) pipelineSteps.push("research");
+  pipelineSteps.push("creator");
+  if (body.enableValidator !== false && (useMultiAgent || parsed.complexity !== "simple")) {
+    pipelineSteps.push("validator");
+  }
+  if (body.enableMemory !== false) {
+    pipelineSteps.push("memory");
+  }
+
+  const estimatedInputTokens = Math.max(180, Math.round(prompt.length * 1.4) + 220);
+  const estimatedOutputTokens = Math.min(4000, Math.max(250, parsed.estimatedOutputTokens || 900));
+  const multiplier = useMultiAgent ? 1.85 : 1;
+  const estimatedCostUsd = Number(
+    (calcCostUsd(activeAdapterId, estimatedInputTokens, estimatedOutputTokens) * multiplier).toFixed(6)
+  );
+
+  const adapterInfo = ADAPTER_REGISTRY[activeAdapterId];
+  const finalReasoning = body.manualAdapterId
+    ? `Выбран вручную: ${adapterInfo.displayName}. Рекомендация Brain: ${parsed.reasoning}`
+    : parsed.reasoning;
+
+  return {
+    detectedIntent,
+    complexity: parsed.complexity || "standard",
+    useMultiAgent,
+    useSearchGrounding,
+    recommendedAdapterId,
+    activeAdapterId,
+    modelDisplayName: adapterInfo.displayName,
+    reasoning: finalReasoning,
+    estimatedInputTokens,
+    estimatedOutputTokens,
+    estimatedCostUsd,
+    estimatedSeconds: useMultiAgent ? 9 : activeAdapterId === "adapter-flash-lite" ? 2 : 5,
+    pipelineSteps,
+  };
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/api/health" && request.method === "GET") {
+      return jsonResponse({ ok: true, runtime: "cloudflare-workers", adapters: Object.values(ADAPTER_REGISTRY) });
+    }
+
+    if (url.pathname === "/api/route-plan" && request.method === "POST") {
+      try {
+        const body = (await request.json()) as RouteRequestBody;
+        if (!body?.prompt || !body.prompt.trim()) {
+          return jsonResponse({ error: "Введите текстовую задачу для маршрутизации." }, 400);
+        }
+        const ai = getAiClient(env);
+        const plan = await buildRoutePlan(ai, body);
+        return jsonResponse({ plan });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/execute" && request.method === "POST") {
+      const { readable, writable } = new TransformStream();
+      const writer = writable.getWriter();
+      const encoder = new TextEncoder();
+
+      const sendEvent = async (event: string, data: unknown) => {
+        await writer.write(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+      };
+
+      (async () => {
+        const startedAt = Date.now();
+        let totalInputTokens = 0;
+        let totalOutputTokens = 0;
+        let totalCostUsd = 0;
+
+        try {
+          const body = (await request.json()) as RouteRequestBody;
+          if (!body?.prompt || !body.prompt.trim()) {
+            await sendEvent("error", { message: "Пустой запрос не может быть выполнен." });
+            return;
+          }
+
+          const ai = getAiClient(env);
+          const brainStart = Date.now();
+          const plan = body.plan ?? (await buildRoutePlan(ai, body));
+
+          const brainCost = calcCostUsd("adapter-flash-lite", 180, 120);
+          totalInputTokens += 180;
+          totalOutputTokens += 120;
+          totalCostUsd += brainCost;
+
+          await sendEvent("plan", { plan });
+          await sendEvent("step", {
+            module: "brain",
+            status: "done",
+            modelUsed: "Gemini 3.1 Flash Lite (Router)",
+            summary: `Намерение: ${plan.detectedIntent} · ${plan.modelDisplayName}`,
+            durationMs: Math.max(Date.now() - brainStart, 180),
+            costUsd: brainCost,
+            inputTokens: 180,
+            outputTokens: 120,
+          });
+
+          const memoryBlock =
+            body.memoryContext && body.memoryContext.length > 0
+              ? `\nРазрешённый контекст пользователя (AI Memory):\n- ${body.memoryContext.join("\n- ")}\n`
+              : "";
+
+          let researchNotes = "";
+          const sources: GroundingSource[] = [];
+
+          if (plan.pipelineSteps.includes("research")) {
+            await sendEvent("step", {
+              module: "research",
+              status: "running",
+              modelUsed: "Gemini 4 Hydrogen + Google Search",
+              summary: "Проверка фактов и поиск актуальных источников…",
+            });
+
+            const resStart = Date.now();
+            const searchResp = await ai.models.generateContent({
+              model: "gemini-4-hydrogen",
+              contents: `Найди актуальные и проверенные факты по запросу пользователя на русском языке.\nЗапрос: ${body.prompt}`,
+              config: {
+                tools: [{ googleSearch: {} }],
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              },
+            });
+
+            const resIn = searchResp.usageMetadata?.promptTokenCount ?? 260;
+            const resOut = searchResp.usageMetadata?.candidatesTokenCount ?? 320;
+            const resCost = calcCostUsd("adapter-hydrogen-core", resIn, resOut);
+            totalInputTokens += resIn;
+            totalOutputTokens += resOut;
+            totalCostUsd += resCost;
+            researchNotes = searchResp.text ?? "";
+
+            const chunks = searchResp.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+            const seenUris = new Set<string>();
+            for (const chunk of chunks) {
+              const web = chunk.web;
+              if (web?.uri && !seenUris.has(web.uri)) {
+                seenUris.add(web.uri);
+                sources.push({ title: web.title || web.uri, uri: web.uri });
+              }
+            }
+            if (sources.length > 0) {
+              await sendEvent("research_sources", { sources });
+            }
+            await sendEvent("step", {
+              module: "research",
+              status: "done",
+              modelUsed: "Gemini 4 Hydrogen + Search",
+              summary: sources.length > 0 ? `Проверено источников: ${sources.length}` : "Контекст проверен",
+              durationMs: Date.now() - resStart,
+              costUsd: resCost,
+              inputTokens: resIn,
+              outputTokens: resOut,
+            });
+          } else {
+            await sendEvent("step", {
+              module: "research",
+              status: "skipped",
+              summary: "Внешний поиск не требуется для этой задачи",
+            });
+          }
+
+          const creatorModelId =
+            plan.activeAdapterId === "adapter-flash-lite" ? "gemini-3.1-flash-lite" : "gemini-4-hydrogen";
+          const creatorLabel = ADAPTER_REGISTRY[plan.activeAdapterId].displayName;
+
+          await sendEvent("step", {
+            module: "creator",
+            status: "running",
+            modelUsed: creatorLabel,
+            summary: "Генерация результата…",
+          });
+
+          const creatorStart = Date.now();
+          let finalResponseText = "";
+          let creatorIn = 0;
+          let creatorOut = 0;
+
+          if (plan.detectedIntent === "music") {
+            const musicResp = await ai.models.generateContent({
+              model: "gemini-4-hydrogen",
+              contents: `Ты — AI Music Lab внутри iField ONE.\n${memoryBlock}\nСоздай песню, аранжировку и 4 аккорда (MIDI padNotes + bassNote) по запросу: "${body.prompt}".`,
+              config: {
+                thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+                responseMimeType: "application/json",
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    genre: { type: Type.STRING },
+                    bpm: { type: Type.INTEGER },
+                    musicalKey: { type: Type.STRING },
+                    vocalArrangement: { type: Type.STRING },
+                    productionNotes: { type: Type.STRING },
+                    lyrics: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          section: { type: Type.STRING },
+                          performer: { type: Type.STRING },
+                          lines: { type: Type.ARRAY, items: { type: Type.STRING } },
+                        },
+                        required: ["section", "performer", "lines"],
+                      },
+                    },
+                    chordProgression: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          name: { type: Type.STRING },
+                          padNotes: { type: Type.ARRAY, items: { type: Type.INTEGER } },
+                          bassNote: { type: Type.INTEGER },
+                        },
+                        required: ["name", "padNotes", "bassNote"],
+                      },
+                    },
+                  },
+                  required: [
+                    "title",
+                    "genre",
+                    "bpm",
+                    "musicalKey",
+                    "vocalArrangement",
+                    "productionNotes",
+                    "lyrics",
+                    "chordProgression",
+                  ],
+                },
+              },
+            });
+            creatorIn = musicResp.usageMetadata?.promptTokenCount ?? 450;
+            creatorOut = musicResp.usageMetadata?.candidatesTokenCount ?? 950;
+            const musicData = JSON.parse(musicResp.text || "{}");
+            finalResponseText = `Создан трек **«${musicData.title}»** (${musicData.genre}, ${musicData.bpm} BPM, ${musicData.musicalKey}).\n\nВокальная структура: ${musicData.vocalArrangement}.\n\n${musicData.productionNotes}`;
+            await sendEvent("creator_chunk", { text: finalResponseText });
+            await sendEvent("artifact", { type: "music_track", data: musicData });
+          } else if (plan.detectedIntent === "visual") {
+            const visualResp = await ai.models.generateContent({
+              model: "gemini-4-hydrogen",
+              contents: `Ты — AI Studio внутри iField ONE.\n${memoryBlock}\nСоздай title, artDirection, palette (4 HEX), studioPrompt и детализированный svgMarkup (<svg viewBox="0 0 800 500">...</svg>) по запросу: "${body.prompt}".`,
+              config: {
+                thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+                responseMimeType: "application/json",
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    artDirection: { type: Type.STRING },
+                    palette: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    studioPrompt: { type: Type.STRING },
+                    svgMarkup: { type: Type.STRING },
+                  },
+                  required: ["title", "artDirection", "palette", "studioPrompt", "svgMarkup"],
+                },
+              },
+            });
+            creatorIn = visualResp.usageMetadata?.promptTokenCount ?? 400;
+            creatorOut = visualResp.usageMetadata?.candidatesTokenCount ?? 1100;
+            const visualData = JSON.parse(visualResp.text || "{}");
+            visualData.svgMarkup = sanitizeSvg(visualData.svgMarkup || "");
+            finalResponseText = `Визуальная композиция **«${visualData.title}»** готова.\n\n${visualData.artDirection}`;
+            await sendEvent("creator_chunk", { text: finalResponseText });
+            await sendEvent("artifact", { type: "visual_svg", data: visualData });
+          } else {
+            const isCodeOrGame = plan.detectedIntent === "code" || plan.detectedIntent === "game";
+            const systemParts = [
+              `Ты — AI Creator, исполнительное ядро универсального сервиса iField ONE.`,
+              `Отвечай на языке пользователя чётко и по делу.`,
+              memoryBlock,
+              researchNotes ? `Проверенные данные AI Research:\n${researchNotes}\n` : "",
+              isCodeOrGame
+                ? `Дай краткое описание и ОДИН самодостаточный рабочий блок \`\`\`html ... \`\`\` с CSS и JS под iPhone (375px-430px) и десктоп.`
+                : `Дай точный, полезный ответ в Markdown.`,
+            ]
+              .filter(Boolean)
+              .join("\n");
+
+            const stream = await ai.models.generateContentStream({
+              model: creatorModelId,
+              contents: body.prompt,
+              config: {
+                systemInstruction: systemParts,
+                ...(creatorModelId === "gemini-4-hydrogen"
+                  ? {
+                      thinkingConfig: {
+                        thinkingLevel:
+                          plan.activeAdapterId === "adapter-hydrogen-deep" || plan.useMultiAgent
+                            ? ThinkingLevel.HIGH
+                            : ThinkingLevel.MEDIUM,
+                      },
+                    }
+                  : {}),
+              },
+            });
+
+            for await (const chunk of stream) {
+              const piece = chunk.text ?? "";
+              if (piece) {
+                finalResponseText += piece;
+                await sendEvent("creator_chunk", { text: finalResponseText });
+              }
+              if (chunk.usageMetadata) {
+                creatorIn = chunk.usageMetadata.promptTokenCount ?? creatorIn;
+                creatorOut = chunk.usageMetadata.candidatesTokenCount ?? creatorOut;
+              }
+            }
+
+            if (creatorIn === 0) creatorIn = plan.estimatedInputTokens;
+            if (creatorOut === 0) creatorOut = Math.max(120, Math.round(finalResponseText.length / 3.2));
+
+            const htmlCode = extractHtmlBlock(finalResponseText);
+            if (htmlCode) {
+              await sendEvent("artifact", {
+                type: "code_app",
+                data: {
+                  title: plan.detectedIntent === "game" ? "Интерактивная игра" : "Веб-приложение",
+                  html: htmlCode,
+                  mobileOptimized: true,
+                },
+              });
+              const summaryOnly = stripCodeBlockForSummary(finalResponseText);
+              if (summaryOnly) {
+                finalResponseText = summaryOnly;
+                await sendEvent("creator_chunk", { text: finalResponseText });
+              }
+            }
+          }
+
+          const creatorCost = calcCostUsd(plan.activeAdapterId, creatorIn, creatorOut);
+          totalInputTokens += creatorIn;
+          totalOutputTokens += creatorOut;
+          totalCostUsd += creatorCost;
+
+          await sendEvent("step", {
+            module: "creator",
+            status: "done",
+            modelUsed: creatorLabel,
+            summary: "Результат сформирован",
+            durationMs: Date.now() - creatorStart,
+            costUsd: creatorCost,
+            inputTokens: creatorIn,
+            outputTokens: creatorOut,
+          });
+
+          if (plan.pipelineSteps.includes("validator")) {
+            await sendEvent("step", {
+              module: "validator",
+              status: "running",
+              modelUsed: "Gemini 3.1 Flash Lite (Auditor)",
+              summary: "Проверка качества и мобильной адаптации…",
+            });
+            const valStart = Date.now();
+            const valResp = await ai.models.generateContent({
+              model: "gemini-3.1-flash-lite",
+              contents: `Ты — AI Validator. Задача: "${body.prompt}". Ответ: """${finalResponseText.slice(0, 2600)}""". Проведи 3 проверки и верни честный вердикт на русском.`,
+              config: {
+                responseMimeType: "application/json",
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    passed: { type: Type.BOOLEAN },
+                    scoreLabel: { type: Type.STRING },
+                    checks: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          label: { type: Type.STRING },
+                          ok: { type: Type.BOOLEAN },
+                          note: { type: Type.STRING },
+                        },
+                        required: ["label", "ok", "note"],
+                      },
+                    },
+                    refinedNote: { type: Type.STRING },
+                  },
+                  required: ["passed", "scoreLabel", "checks", "refinedNote"],
+                },
+              },
+            });
+            const valIn = valResp.usageMetadata?.promptTokenCount ?? 220;
+            const valOut = valResp.usageMetadata?.candidatesTokenCount ?? 180;
+            const valCost = calcCostUsd("adapter-flash-lite", valIn, valOut);
+            totalInputTokens += valIn;
+            totalOutputTokens += valOut;
+            totalCostUsd += valCost;
+            const report = JSON.parse(valResp.text || "{}");
+            await sendEvent("validator_report", report);
+            await sendEvent("step", {
+              module: "validator",
+              status: "done",
+              modelUsed: "Gemini 3.1 Flash Lite (Auditor)",
+              summary: report.passed ? "Проверка пройдена" : "Есть рекомендации",
+              durationMs: Date.now() - valStart,
+              costUsd: valCost,
+              inputTokens: valIn,
+              outputTokens: valOut,
+            });
+          } else {
+            await sendEvent("step", {
+              module: "validator",
+              status: "skipped",
+              summary: "Быстрый режим без дополнительной проверки",
+            });
+          }
+
+          if (plan.pipelineSteps.includes("memory")) {
+            const memStart = Date.now();
+            const memResp = await ai.models.generateContent({
+              model: "gemini-3.1-flash-lite",
+              contents: `Извлеки ОДИН устойчивый факт о предпочтениях пользователя из запроса: "${body.prompt}", иначе shouldSave: false.`,
+              config: {
+                responseMimeType: "application/json",
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    shouldSave: { type: Type.BOOLEAN },
+                    fact: { type: Type.STRING },
+                    category: { type: Type.STRING },
+                  },
+                  required: ["shouldSave", "fact", "category"],
+                },
+              },
+            });
+            const memIn = memResp.usageMetadata?.promptTokenCount ?? 110;
+            const memOut = memResp.usageMetadata?.candidatesTokenCount ?? 60;
+            const memCost = calcCostUsd("adapter-flash-lite", memIn, memOut);
+            totalInputTokens += memIn;
+            totalOutputTokens += memOut;
+            totalCostUsd += memCost;
+            const memParsed = JSON.parse(memResp.text || "{}");
+            if (memParsed.shouldSave && memParsed.fact) {
+              await sendEvent("memory_suggestion", {
+                fact: memParsed.fact,
+                category: memParsed.category || "Предпочтения",
+              });
+            }
+            await sendEvent("step", {
+              module: "memory",
+              status: "done",
+              modelUsed: "Local Privacy Vault",
+              summary: memParsed.shouldSave ? "Предложен факт в память" : "Новых предпочтений не найдено",
+              durationMs: Date.now() - memStart,
+              costUsd: memCost,
+              inputTokens: memIn,
+              outputTokens: memOut,
+            });
+          } else {
+            await sendEvent("step", {
+              module: "memory",
+              status: "skipped",
+              summary: "Память отключена",
+            });
+          }
+
+          await sendEvent("complete", {
+            totalCostUsd: Number(totalCostUsd.toFixed(6)),
+            totalInputTokens,
+            totalOutputTokens,
+            totalDurationMs: Date.now() - startedAt,
+            modelSummary: plan.modelDisplayName,
+          });
+        } catch (err) {
+          await sendEvent("error", { message: err instanceof Error ? err.message : String(err) });
+        } finally {
+          await writer.close();
+        }
+      })();
+
+      return new Response(readable, {
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+        },
+      });
+    }
+
+    if (env.ASSETS) {
+      return env.ASSETS.fetch(request);
+    }
+
+    return new Response("Not Found", { status: 404 });
+  },
+};
