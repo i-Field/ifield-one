@@ -18,6 +18,7 @@ One interface. Many intelligences. One result. Универсальный ИИ-�
 
 ## Деплой на Cloudflare Workers из GitHub (можно с iPhone)
 
+
 1. Загрузите репозиторий на **GitHub**.
 2. В панели **Cloudflare Dashboard → Workers & Pages → Create → Import a repository** выберите репозиторий `ifield-one`.
 3. Укажите команды сборки:
