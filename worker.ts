@@ -9,12 +9,41 @@ import type {
   RoutingPriority,
   ServiceMode,
 } from "./src/types.ts";
+import {
+  createStarsInvoiceLink,
+  ensureTelegramWebhookAuto,
+  handleTelegramWebhookUpdate,
+  registerTelegramWebhook,
+  resolveWebhookSecret,
+  verifyTelegramInitData,
+  type TelegramWebhookUpdate,
+} from "./server/telegram.ts";
+import {
+  ensureD1Schema,
+  hashCacheKey,
+  loadUserStateD1,
+  recordStarsPaymentD1,
+  saveTaskRunD1,
+  type D1DatabaseMinimal,
+  type KVNamespaceMinimal,
+} from "./server/d1Store.ts";
+
+let syncedWebhookOrigin: string | null = null;
 
 export interface Env {
   GEMINI_API_KEY: string;
+  TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_WEBHOOK_SECRET?: string;
+  WEBAPP_URL?: string;
+  DB?: D1DatabaseMinimal;
+  CACHE?: KVNamespaceMinimal;
   ASSETS?: {
     fetch: (request: Request) => Promise<Response>;
   };
+}
+
+interface WorkerExecutionContext {
+  waitUntil: (promise: Promise<unknown>) => void;
 }
 
 interface RouteRequestBody {
@@ -26,6 +55,8 @@ interface RouteRequestBody {
   enableMemory?: boolean;
   memoryContext?: string[];
   plan?: RoutePlan;
+  userId?: string;
+  taskId?: string;
 }
 
 const ADAPTER_REGISTRY: Record<AdapterId, ModelAdapterInfo> = {
@@ -60,7 +91,7 @@ const ADAPTER_REGISTRY: Record<AdapterId, ModelAdapterInfo> = {
     id: "adapter-multi-agent",
     displayName: "Multi-Agent Team (Brain · Creator · Validator)",
     providerLabel: "iField Orchestrator · Multi-Model",
-    role: "Командная разработка с независимой проверкой",
+    role: "Командная работа нескольких агентов над сложной задачей",
     costPer1MTokensIn: 0.15,
     costPer1MTokensOut: 0.6,
     speedTier: "Глубокая",
@@ -241,11 +272,128 @@ async function buildRoutePlan(ai: GoogleGenAI, body: RouteRequestBody): Promise<
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: WorkerExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
+    // Автоматическая привязка webhook и secret_token при первом обращении к Worker (с кэшем в KV)
+    const targetOrigin = (env.WEBAPP_URL || url.origin).replace(/\/$/, "");
+    if (
+      env.TELEGRAM_BOT_TOKEN &&
+      url.pathname !== "/api/telegram/webhook" &&
+      syncedWebhookOrigin !== targetOrigin
+    ) {
+      syncedWebhookOrigin = targetOrigin;
+      const syncTask = (async () => {
+        if (env.CACHE) {
+          const cached = await env.CACHE.get(`webhook_synced:${targetOrigin}`, "text");
+          if (cached === "1") return;
+        }
+        await ensureTelegramWebhookAuto({
+          botToken: env.TELEGRAM_BOT_TOKEN!,
+          originUrl: targetOrigin,
+          explicitSecret: env.TELEGRAM_WEBHOOK_SECRET,
+        });
+        if (env.CACHE) {
+          await env.CACHE.put(`webhook_synced:${targetOrigin}`, "1", { expirationTtl: 86400 });
+        }
+      })();
+      if (ctx?.waitUntil) {
+        ctx.waitUntil(syncTask);
+      } else {
+        await syncTask;
+      }
+    }
+
     if (url.pathname === "/api/health" && request.method === "GET") {
-      return jsonResponse({ ok: true, runtime: "cloudflare-workers", adapters: Object.values(ADAPTER_REGISTRY) });
+      return jsonResponse({
+        ok: true,
+        runtime: "cloudflare-workers",
+        d1Connected: Boolean(env.DB),
+        kvConnected: Boolean(env.CACHE),
+        adapters: Object.values(ADAPTER_REGISTRY),
+      });
+    }
+
+    if (url.pathname === "/api/state" && request.method === "GET") {
+      try {
+        const userId = url.searchParams.get("userId") || "guest";
+        if (!env.DB) {
+          return jsonResponse({ storage: "local", history: [], memories: [], wallet: null });
+        }
+        const state = await loadUserStateD1(env.DB, userId);
+        return jsonResponse({ storage: "d1", ...state });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/memory" && request.method === "POST") {
+      try {
+        const body = (await request.json()) as {
+          id?: string;
+          userId?: string;
+          fact?: string;
+          category?: string;
+          enabled?: boolean;
+          createdAt?: string;
+        };
+        if (!body.fact) return jsonResponse({ error: "Отсутствует текст памяти." }, 400);
+        if (!env.DB) return jsonResponse({ ok: true, storage: "local" });
+        await ensureD1Schema(env.DB);
+        await env.DB
+          .prepare(
+            `INSERT OR REPLACE INTO user_memory (id, user_id, fact, category, enabled, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            body.id || `mem_${Date.now()}`,
+            body.userId || "guest",
+            body.fact,
+            body.category || "Предпочтения",
+            body.enabled === false ? 0 : 1,
+            body.createdAt || new Date().toISOString()
+          )
+          .run();
+        return jsonResponse({ ok: true, storage: "d1" });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/memory" && request.method === "PATCH") {
+      try {
+        const body = (await request.json()) as { id?: string; userId?: string; enabled?: boolean };
+        if (!body.id) return jsonResponse({ error: "Не указан ID записи." }, 400);
+        if (!env.DB) return jsonResponse({ ok: true, storage: "local" });
+        await ensureD1Schema(env.DB);
+        await env.DB
+          .prepare(`UPDATE user_memory SET enabled = ? WHERE id = ? AND user_id = ?`)
+          .bind(body.enabled ? 1 : 0, body.id, body.userId || "guest")
+          .run();
+        return jsonResponse({ ok: true, storage: "d1" });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/memory" && request.method === "DELETE") {
+      try {
+        const userId = url.searchParams.get("userId") || "guest";
+        const id = url.searchParams.get("id");
+        if (!env.DB) return jsonResponse({ ok: true, storage: "local" });
+        await ensureD1Schema(env.DB);
+        if (id) {
+          await env.DB
+            .prepare(`DELETE FROM user_memory WHERE id = ? AND user_id = ?`)
+            .bind(id, userId)
+            .run();
+        } else {
+          await env.DB.prepare(`DELETE FROM user_memory WHERE user_id = ?`).bind(userId).run();
+        }
+        return jsonResponse({ ok: true, storage: "d1" });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+      }
     }
 
     if (url.pathname === "/api/route-plan" && request.method === "POST") {
@@ -254,8 +402,22 @@ export default {
         if (!body?.prompt || !body.prompt.trim()) {
           return jsonResponse({ error: "Введите текстовую задачу для маршрутизации." }, 400);
         }
+        const cacheKey = env.CACHE
+          ? `route:${await hashCacheKey(`${body.mode || "auto"}|${body.priority || "balanced"}|${body.manualAdapterId || "auto"}|${body.enableValidator}|${body.prompt.trim()}`)}`
+          : null;
+        if (env.CACHE && cacheKey) {
+          const cachedPlan = (await env.CACHE.get(cacheKey, "json")) as RoutePlan | null;
+          if (cachedPlan) {
+            return jsonResponse({ plan: cachedPlan, cached: true });
+          }
+        }
         const ai = getAiClient(env);
         const plan = await buildRoutePlan(ai, body);
+        if (env.CACHE && cacheKey) {
+          const putPromise = env.CACHE.put(cacheKey, JSON.stringify(plan), { expirationTtl: 1800 });
+          if (ctx?.waitUntil) ctx.waitUntil(putPromise);
+          else await putPromise;
+        }
         return jsonResponse({ plan });
       } catch (err) {
         return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
@@ -664,11 +826,29 @@ export default {
             });
           }
 
+          const finalDurationMs = Date.now() - startedAt;
+          const roundedCostUsd = Number(totalCostUsd.toFixed(6));
+
+          if (env.DB) {
+            await saveTaskRunD1(env.DB, body.userId || "guest", {
+              id: body.taskId || `task_${Date.now()}`,
+              prompt: body.prompt,
+              mode: body.mode || "auto",
+              plan,
+              responseText: finalResponseText,
+              sourcesJson: JSON.stringify(sources),
+              totalCostUsd: roundedCostUsd,
+              inputTokens: totalInputTokens,
+              outputTokens: totalOutputTokens,
+              durationMs: finalDurationMs,
+            }).catch(() => {});
+          }
+
           await sendEvent("complete", {
-            totalCostUsd: Number(totalCostUsd.toFixed(6)),
+            totalCostUsd: roundedCostUsd,
             totalInputTokens,
             totalOutputTokens,
-            totalDurationMs: Date.now() - startedAt,
+            totalDurationMs: finalDurationMs,
             modelSummary: plan.modelDisplayName,
           });
         } catch (err) {
@@ -687,6 +867,122 @@ export default {
       });
     }
 
+    if (url.pathname === "/api/telegram/auth" && request.method === "POST") {
+      try {
+        const { initData } = (await request.json()) as { initData?: string };
+        const botToken = env.TELEGRAM_BOT_TOKEN || "";
+        if (!initData) {
+          return jsonResponse({ error: "Отсутствует initData Telegram." }, 400);
+        }
+        if (!botToken) {
+          return jsonResponse({ verified: false, guestMode: true });
+        }
+        const user = await verifyTelegramInitData(initData, botToken);
+        if (!user) {
+          return jsonResponse({ error: "Недействительная подпись Telegram initData." }, 401);
+        }
+        return jsonResponse({ verified: true, user });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/billing/create-stars-invoice" && request.method === "POST") {
+      try {
+        const { packageId, userId } = (await request.json()) as {
+          packageId?: "pack_start" | "pack_studio" | "pack_pro_month";
+          userId?: string | number;
+        };
+        const botToken = env.TELEGRAM_BOT_TOKEN || "";
+        if (!botToken) {
+          return jsonResponse(
+            { error: "Оплата Telegram Stars требует добавления TELEGRAM_BOT_TOKEN в Secrets Worker." },
+            400
+          );
+        }
+        if (!packageId) {
+          return jsonResponse({ error: "Не указан пакет оплаты." }, 400);
+        }
+        const invoiceUrl = await createStarsInvoiceLink(botToken, packageId, userId);
+        return jsonResponse({ invoiceUrl });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/telegram/webhook" && request.method === "POST") {
+      try {
+        const botToken = env.TELEGRAM_BOT_TOKEN || "";
+        if (!botToken) {
+          return jsonResponse({ error: "TELEGRAM_BOT_TOKEN не настроен." }, 500);
+        }
+        const expectedSecret = await resolveWebhookSecret(botToken, env.TELEGRAM_WEBHOOK_SECRET);
+        const incomingSecret = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
+        if (incomingSecret !== expectedSecret) {
+          return jsonResponse({ error: "Неверный секретный заголовок webhook." }, 403);
+        }
+        const update = (await request.json()) as TelegramWebhookUpdate;
+        const hookResult = await handleTelegramWebhookUpdate(update, {
+          botToken,
+          webAppUrl: env.WEBAPP_URL || url.origin,
+          generateQuickReply: async (promptText) => {
+            const ai = getAiClient(env);
+            const resp = await ai.models.generateContent({
+              model: "gemini-4-hydrogen",
+              contents: promptText,
+              config: {
+                systemInstruction: "Ты — ассистент iField ONE в Telegram. Отвечай кратко, по делу и на языке пользователя.",
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              },
+            });
+            return {
+              text: resp.text ?? "Не удалось сформировать ответ.",
+              modelLabel: "Gemini 4 Hydrogen",
+            };
+          },
+        });
+        if (hookResult.paymentRecorded && env.DB) {
+          await recordStarsPaymentD1(env.DB, {
+            chargeId: hookResult.paymentRecorded.chargeId,
+            userId: `tg_${hookResult.paymentRecorded.userId}`,
+            packageId: hookResult.paymentRecorded.packageId,
+            starsAmount: hookResult.paymentRecorded.stars,
+          }).catch(() => {});
+        }
+        return jsonResponse({ ok: true });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/telegram/set-webhook" && (request.method === "POST" || request.method === "GET")) {
+      try {
+        const botToken = env.TELEGRAM_BOT_TOKEN || "";
+        const webhookSecret = env.TELEGRAM_WEBHOOK_SECRET || "";
+        if (!botToken || !webhookSecret) {
+          return jsonResponse(
+            { error: "Задайте TELEGRAM_BOT_TOKEN и TELEGRAM_WEBHOOK_SECRET в Secrets Worker." },
+            400
+          );
+        }
+        const providedSecret = url.searchParams.get("secret") || request.headers.get("x-webhook-secret") || "";
+        if (providedSecret !== webhookSecret) {
+          return jsonResponse({ error: "Неверный секрет управления webhook." }, 403);
+        }
+        const baseUrl = env.WEBAPP_URL || url.origin;
+        const webhookUrl = `${baseUrl.replace(/\/$/, "")}/api/telegram/webhook`;
+        const result = await registerTelegramWebhook({
+          botToken,
+          webhookUrl,
+          secretToken: webhookSecret,
+        });
+        return jsonResponse({ ok: result.ok, webhookUrl, telegram: result });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+      }
+    }
+
+    // Serve built SPA static assets from dist/
     if (env.ASSETS) {
       return env.ASSETS.fetch(request);
     }
