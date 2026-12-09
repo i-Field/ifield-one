@@ -6,13 +6,11 @@ compatibility_flags = ["nodejs_compat"]
 [assets]
 directory = "./dist"
 binding = "ASSETS"
+
 [[d1_databases]]
 binding = "DB"
 database_name = "ifield-one-db"
-database_id = ""d1_databases": [{
-    "binding": "DB",
-    "database_name": "ifield-one-db",
-    "database_id": "8b2dc0c8-9926-47c4-8162-63109dbd821b"
+database_id = "8b2dc0c8-9926-47c4-8162-63109dbd821b"
 
 [[kv_namespaces]]
 binding = "CACHE"
