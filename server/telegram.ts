@@ -290,8 +290,9 @@ export async function handleTelegramWebhookUpdate(
 }
 
 export async function resolveWebhookSecret(botToken: string, explicitSecret?: string): Promise<string> {
-  if (explicitSecret && explicitSecret.trim()) {
-    return explicitSecret.trim();
+  const trimmed = explicitSecret?.trim() || "";
+  if (trimmed && /^[A-Za-z0-9_-]{1,256}$/.test(trimmed)) {
+    return trimmed;
   }
   const encoder = new TextEncoder();
   const key = await crypto.subtle.importKey(
@@ -301,7 +302,11 @@ export async function resolveWebhookSecret(botToken: string, explicitSecret?: st
     false,
     ["sign"]
   );
-  const sig = await crypto.subtle.sign("HMAC", key, encoder.encode("ifield-one-webhook-v1"));
+  const sig = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    encoder.encode(trimmed ? `ifield-one-webhook-v1:${trimmed}` : "ifield-one-webhook-v1")
+  );
   return Array.from(new Uint8Array(sig))
     .slice(0, 16)
     .map((b) => b.toString(16).padStart(2, "0"))
@@ -338,7 +343,11 @@ export async function ensureTelegramWebhookAuto(opts: {
       webhookUrl,
       secretToken,
     });
-    return Boolean(res.ok);
+    if (res.ok) return true;
+
+    // Если Telegram вернул 429 (частый вызов setWebhook) — проверяем, что нужный webhook уже активен
+    const diag = await getTelegramDiagnosticStatus(opts.botToken);
+    return Boolean(diag.ok && diag.webhookUrl === webhookUrl);
   } catch {
     return false;
   }
