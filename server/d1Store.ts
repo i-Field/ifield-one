@@ -31,6 +31,7 @@ export async function ensureD1Schema(db: D1DatabaseMinimal): Promise<void> {
         plan_json TEXT NOT NULL,
         response_text TEXT NOT NULL,
         sources_json TEXT NOT NULL DEFAULT '[]',
+        artifacts_json TEXT NOT NULL DEFAULT '{}',
         total_cost_usd REAL NOT NULL DEFAULT 0,
         input_tokens INTEGER NOT NULL DEFAULT 0,
         output_tokens INTEGER NOT NULL DEFAULT 0,
@@ -75,6 +76,10 @@ export async function ensureD1Schema(db: D1DatabaseMinimal): Promise<void> {
       `CREATE INDEX IF NOT EXISTS idx_user_memory_user ON user_memory(user_id, created_at DESC)`
     ),
   ]);
+  await db
+    .prepare(`ALTER TABLE task_runs ADD COLUMN artifacts_json TEXT NOT NULL DEFAULT '{}'`)
+    .run()
+    .catch(() => {});
   d1SchemaInitialized = true;
 }
 
@@ -88,6 +93,7 @@ export async function saveTaskRunD1(
     plan: RoutePlan;
     responseText: string;
     sourcesJson: string;
+    artifactsJson?: string;
     totalCostUsd: number;
     inputTokens: number;
     outputTokens: number;
@@ -98,8 +104,8 @@ export async function saveTaskRunD1(
   await db
     .prepare(
       `INSERT OR REPLACE INTO task_runs
-       (id, user_id, prompt, mode, plan_json, response_text, sources_json, total_cost_usd, input_tokens, output_tokens, duration_ms, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       (id, user_id, prompt, mode, plan_json, response_text, sources_json, artifacts_json, total_cost_usd, input_tokens, output_tokens, duration_ms, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .bind(
       task.id,
@@ -109,6 +115,7 @@ export async function saveTaskRunD1(
       JSON.stringify(task.plan),
       task.responseText,
       task.sourcesJson,
+      task.artifactsJson || "{}",
       task.totalCostUsd,
       task.inputTokens,
       task.outputTokens,
@@ -126,7 +133,7 @@ export async function loadUserStateD1(
 
   const taskRows = await db
     .prepare(
-      `SELECT id, prompt, mode, plan_json, response_text, sources_json, total_cost_usd, input_tokens, output_tokens, duration_ms, created_at
+      `SELECT id, prompt, mode, plan_json, response_text, sources_json, artifacts_json, total_cost_usd, input_tokens, output_tokens, duration_ms, created_at
        FROM task_runs WHERE user_id = ? ORDER BY created_at DESC LIMIT 15`
     )
     .bind(userId)
@@ -137,6 +144,7 @@ export async function loadUserStateD1(
       plan_json: string;
       response_text: string;
       sources_json: string;
+      artifacts_json?: string;
       total_cost_usd: number;
       input_tokens: number;
       output_tokens: number;
@@ -146,6 +154,20 @@ export async function loadUserStateD1(
 
   const history: TaskRunRecord[] = (taskRows.results ?? []).map((r) => {
     const plan = JSON.parse(r.plan_json) as RoutePlan;
+    let artifacts: {
+      codeArtifact?: TaskRunRecord["codeArtifact"];
+      musicArtifact?: TaskRunRecord["musicArtifact"];
+      visualArtifact?: TaskRunRecord["visualArtifact"];
+      validatorReport?: TaskRunRecord["validatorReport"];
+    } = {};
+    try {
+      if (r.artifacts_json) {
+        artifacts = JSON.parse(r.artifacts_json);
+      }
+    } catch {
+      artifacts = {};
+    }
+
     return {
       id: r.id,
       prompt: r.prompt,
@@ -170,6 +192,10 @@ export async function loadUserStateD1(
       },
       responseText: r.response_text,
       sources: JSON.parse(r.sources_json || "[]"),
+      codeArtifact: artifacts.codeArtifact,
+      musicArtifact: artifacts.musicArtifact,
+      visualArtifact: artifacts.visualArtifact,
+      validatorReport: artifacts.validatorReport,
       totalCostUsd: r.total_cost_usd,
       totalInputTokens: r.input_tokens,
       totalOutputTokens: r.output_tokens,
