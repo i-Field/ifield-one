@@ -32,6 +32,7 @@ interface ConfigAndEconomyViewProps {
   telegramUser: TelegramUserProfile | null;
   wallet: UserWallet | null;
   storageBackend: "d1" | "local";
+  onPaymentSuccess?: () => void;
 }
 
 export const ConfigAndEconomyView: React.FC<ConfigAndEconomyViewProps> = ({
@@ -42,9 +43,15 @@ export const ConfigAndEconomyView: React.FC<ConfigAndEconomyViewProps> = ({
   telegramUser,
   wallet,
   storageBackend,
+  onPaymentSuccess,
 }) => {
   const [buyingPkgId, setBuyingPkgId] = useState<StarsPackage["id"] | null>(null);
-  const [starsFeedback, setStarsFeedback] = useState<{ type: "ok" | "error" | "link"; text: string; url?: string } | null>(null);
+  const [artworkError, setArtworkError] = useState(false);
+  const [starsFeedback, setStarsFeedback] = useState<{
+    type: "ok" | "error" | "link";
+    text: string;
+    url?: string;
+  } | null>(null);
 
   const handleBuyWithStars = async (pkg: StarsPackage) => {
     setBuyingPkgId(pkg.id);
@@ -64,26 +71,37 @@ export const ConfigAndEconomyView: React.FC<ConfigAndEconomyViewProps> = ({
       }
 
       const tgWebApp = (window as unknown as { Telegram?: { WebApp?: TelegramWebAppApi } }).Telegram?.WebApp;
-      if (tgWebApp?.openInvoice) {
+      const isInsideTelegramMiniApp = Boolean(tgWebApp?.initData && tgWebApp?.openInvoice);
+
+      if (isInsideTelegramMiniApp && tgWebApp?.openInvoice) {
         tgWebApp.openInvoice(data.invoiceUrl, (status) => {
           if (status === "paid") {
             if (pkg.grantsPro) {
               onUpdateConfig({ userPlanTier: "pro" });
             }
+            onPaymentSuccess?.();
             setStarsFeedback({
               type: "ok",
               text: `Оплата принята: ${pkg.title} (${pkg.starsAmount} ⭐). Доступ обновлён.`,
             });
           } else if (status === "cancelled") {
-            setStarsFeedback({ type: "error", text: "Оплата отменена пользователем." });
+            setStarsFeedback({
+              type: "link",
+              text: "Оплата отменена. Вы можете вернуться к счёту в любой момент:",
+              url: data.invoiceUrl,
+            });
           } else {
-            setStarsFeedback({ type: "error", text: `Статус оплаты: ${status}` });
+            setStarsFeedback({
+              type: "error",
+              text: `Не удалось завершить оплату в окне Mini App (${status}). Откройте счёт напрямую в чате Telegram:`,
+              url: data.invoiceUrl,
+            });
           }
         });
       } else {
         setStarsFeedback({
           type: "link",
-          text: `Счёт на ${pkg.starsAmount} ⭐ сформирован. Откройте его в Telegram для оплаты:`,
+          text: `Счёт на ${pkg.starsAmount} ⭐ готов. Нажмите, чтобы открыть оплату в Telegram:`,
           url: data.invoiceUrl,
         });
       }
@@ -274,14 +292,22 @@ export const ConfigAndEconomyView: React.FC<ConfigAndEconomyViewProps> = ({
 
         {/* Vision Artwork Card */}
         <div className="lg:col-span-5 rounded-2xl border border-white/10 bg-[#0B121F] overflow-hidden flex flex-col">
-          <div className="relative flex-1 min-h-[280px] bg-[#070B12]">
-            <img
-              src="/assets/aistudio/527BD362-1991-4C04-A46C-6AE8CEC9738A_514a8ada.png"
-              alt="Концепция экосистемы iField — AI Brain, Studio, Code, Game Lab, Music Lab и Private AI"
-              referrerPolicy="no-referrer"
-              className="w-full h-full object-cover"
-            />
-            <div className="absolute inset-0 bg-gradient-to-t from-[#0B121F] via-transparent to-transparent" />
+          <div className="relative flex-1 min-h-[260px] bg-[radial-gradient(circle_at_center,rgba(16,185,129,0.2),#070B12_72%)] flex items-center justify-center">
+            {!artworkError ? (
+              <img
+                src="/assets/aistudio/527BD362-1991-4C04-A46C-6AE8CEC9738A_514a8ada.png"
+                alt="Концепция экосистемы iField — AI Brain, Studio, Code, Game Lab, Music Lab и Private AI"
+                referrerPolicy="no-referrer"
+                onError={() => setArtworkError(true)}
+                className="w-full h-full object-cover"
+              />
+            ) : (
+              <div className="p-8 text-center space-y-2">
+                <Sprout className="w-10 h-10 text-emerald-400 mx-auto" />
+                <div className="text-sm font-semibold text-white">iField ONE · AI Core</div>
+              </div>
+            )}
+            <div className="absolute inset-0 bg-gradient-to-t from-[#0B121F] via-transparent to-transparent pointer-events-none" />
           </div>
           <div className="p-5 space-y-2">
             <div className="flex items-center gap-2 text-xs text-emerald-400 font-medium">
@@ -311,7 +337,7 @@ export const ConfigAndEconomyView: React.FC<ConfigAndEconomyViewProps> = ({
               Пакеты токенов и Pro за Telegram Stars
             </h3>
             <p className="text-xs sm:text-sm text-slate-400 mt-1">
-              Оплата проходит через встроенный механизм Telegram Stars (`XTR`) в боте или Mini App.
+              Оплата проходит через встроенный механизм Telegram Stars (XTR) в боте или Mini App.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0 self-start sm:self-auto">
