@@ -1,5 +1,5 @@
 import React, { useRef, useState } from "react";
-import { Check, Database, Lock, Pencil, Plus, Trash2, X } from "lucide-react";
+import { ArrowLeft, Check, Database, Lock, Pencil, Plus, Trash2, X } from "lucide-react";
 import type { MemoryItem } from "../types";
 
 interface MemoryVaultViewProps {
@@ -11,6 +11,7 @@ interface MemoryVaultViewProps {
   onToggleMemoryItem: (id: string) => void;
   onDeleteMemoryItem: (id: string) => void;
   onClearAll: () => void;
+  onBack?: () => void;
 }
 
 const CATEGORIES = ["Предпочтения", "Стек и код", "Стиль и язык", "Проект"];
@@ -289,6 +290,7 @@ export const MemoryVaultView: React.FC<MemoryVaultViewProps> = ({
   onToggleMemoryItem,
   onDeleteMemoryItem,
   onClearAll,
+  onBack,
 }) => {
   const [newFact, setNewFact] = useState("");
   const [newCategory, setNewCategory] = useState("Предпочтения");
@@ -304,7 +306,17 @@ export const MemoryVaultView: React.FC<MemoryVaultViewProps> = ({
   };
 
   return (
-    <div className="max-w-4xl mx-auto px-4 sm:px-6 py-8 space-y-8">
+    <div className="max-w-4xl mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-6 sm:space-y-8">
+      {onBack && (
+        <button
+          type="button"
+          onClick={onBack}
+          className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-xl border border-white/10 bg-[#0B121F] hover:border-white/25 text-xs font-medium text-slate-300 hover:text-white transition-colors"
+        >
+          <ArrowLeft className="w-3.5 h-3.5" />
+          <span>Назад в AI Core</span>
+        </button>
+      )}
       <section className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="space-y-2">
           <div className="flex items-center gap-2 text-xs text-emerald-400 font-medium">
