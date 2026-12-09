@@ -1,372 +1,1039 @@
-import type { StarsPackage, TelegramUserProfile } from "../src/types.ts";
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
+import type {
+  AdapterId,
+  DetectedIntent,
+  GroundingSource,
+  ModelAdapterInfo,
+  ModuleId,
+  RoutePlan,
+  RoutingPriority,
+  ServiceMode,
+} from "./src/types.ts";
+import {
+  createStarsInvoiceLink,
+  ensureTelegramWebhookAuto,
+  getTelegramDiagnosticStatus,
+  handleTelegramWebhookUpdate,
+  registerTelegramWebhook,
+  resolveWebhookSecret,
+  verifyTelegramInitData,
+  type TelegramWebhookUpdate,
+} from "./server/telegram.ts";
+import {
+  ensureD1Schema,
+  hashCacheKey,
+  loadUserStateD1,
+  recordStarsPaymentD1,
+  saveTaskRunD1,
+  type D1DatabaseMinimal,
+  type KVNamespaceMinimal,
+} from "./server/d1Store.ts";
 
-export const SERVER_STARS_PACKAGES: Record<StarsPackage["id"], StarsPackage> = {
-  pack_start: {
-    id: "pack_start",
-    title: "Пакет «Старт»",
-    description: "500 000 токенов AI Core (~100 стандартных задач без подписки)",
-    starsAmount: 50,
-    creditsLabel: "+500K токенов",
-    grantsPro: false,
+let syncedWebhookOrigin: string | null = null;
+
+export interface Env {
+  GEMINI_API_KEY: string;
+  TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_WEBHOOK_SECRET?: string;
+  WEBAPP_URL?: string;
+  DB?: D1DatabaseMinimal;
+  CACHE?: KVNamespaceMinimal;
+  ASSETS?: {
+    fetch: (request: Request) => Promise<Response>;
+  };
+}
+
+interface WorkerExecutionContext {
+  waitUntil: (promise: Promise<unknown>) => void;
+}
+
+interface RouteRequestBody {
+  prompt: string;
+  mode?: ServiceMode;
+  priority?: RoutingPriority;
+  manualAdapterId?: AdapterId | null;
+  enableValidator?: boolean;
+  enableMemory?: boolean;
+  memoryContext?: string[];
+  plan?: RoutePlan;
+  userId?: string;
+  taskId?: string;
+}
+
+const ADAPTER_REGISTRY: Record<AdapterId, ModelAdapterInfo> = {
+  "adapter-flash-lite": {
+    id: "adapter-flash-lite",
+    displayName: "Gemini 3.1 Flash Lite",
+    providerLabel: "Google Gemini · Lite Adapter",
+    role: "Экономия и мгновенные ответы",
+    costPer1MTokensIn: 0.075,
+    costPer1MTokensOut: 0.3,
+    speedTier: "Мгновенная",
   },
-  pack_studio: {
-    id: "pack_studio",
-    title: "Пакет «Студия»",
-    description: "2 000 000 токенов для Music Lab, Game Lab и команды агентов",
-    starsAmount: 150,
-    creditsLabel: "+2M токенов",
-    grantsPro: false,
+  "adapter-hydrogen-core": {
+    id: "adapter-hydrogen-core",
+    displayName: "Gemini 4 Hydrogen",
+    providerLabel: "Google Gemini · Core Adapter",
+    role: "Универсальный баланс качества и скорости",
+    costPer1MTokensIn: 0.15,
+    costPer1MTokensOut: 0.6,
+    speedTier: "Сбалансированная",
   },
-  pack_pro_month: {
-    id: "pack_pro_month",
-    title: "Тариф «Pro 30 дней»",
-    description: "Все адаптеры моделей, приоритетный маршрутизатор и глубокий аудит",
-    starsAmount: 300,
-    creditsLabel: "Pro на 30 дней",
-    grantsPro: true,
+  "adapter-hydrogen-deep": {
+    id: "adapter-hydrogen-deep",
+    displayName: "Gemini 4 Hydrogen (Deep Thinking)",
+    providerLabel: "Google Gemini · Reasoning Adapter",
+    role: "Код, архитектура, игры и сложная логика",
+    costPer1MTokensIn: 0.15,
+    costPer1MTokensOut: 0.6,
+    speedTier: "Глубокая",
+  },
+  "adapter-multi-agent": {
+    id: "adapter-multi-agent",
+    displayName: "Multi-Agent Team (Brain · Creator · Validator)",
+    providerLabel: "iField Orchestrator · Multi-Model",
+    role: "Командная разработка с независимой проверкой",
+    costPer1MTokensIn: 0.15,
+    costPer1MTokensOut: 0.6,
+    speedTier: "Глубокая",
   },
 };
 
-function bytesToHex(buffer: ArrayBuffer): string {
-  return Array.from(new Uint8Array(buffer))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-}
-
-export async function verifyTelegramInitData(
-  initData: string,
-  botToken: string
-): Promise<TelegramUserProfile | null> {
-  if (!initData || !botToken) return null;
-  const params = new URLSearchParams(initData);
-  const hash = params.get("hash");
-  if (!hash) return null;
-
-  params.delete("hash");
-  const entries = Array.from(params.entries()).sort(([a], [b]) => a.localeCompare(b));
-  const dataCheckString = entries.map(([k, v]) => `${k}=${v}`).join("\n");
-
-  const encoder = new TextEncoder();
-  const webAppKey = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode("WebAppData"),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  const secretKeyBytes = await crypto.subtle.sign("HMAC", webAppKey, encoder.encode(botToken));
-  const secretKey = await crypto.subtle.importKey(
-    "raw",
-    secretKeyBytes,
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  const signatureBytes = await crypto.subtle.sign("HMAC", secretKey, encoder.encode(dataCheckString));
-  const computedHash = bytesToHex(signatureBytes);
-
-  if (computedHash !== hash) return null;
-
-  const userJson = params.get("user");
-  if (!userJson) return null;
-  const parsed = JSON.parse(userJson) as {
-    id: number;
-    first_name?: string;
-    username?: string;
-  };
-
-  return {
-    id: parsed.id,
-    firstName: parsed.first_name || "Telegram User",
-    username: parsed.username,
-    verified: true,
-  };
-}
-
-export async function callTelegramBotApi<T = unknown>(
-  botToken: string,
-  method: string,
-  payload: Record<string, unknown>
-): Promise<{ ok: boolean; result?: T; description?: string }> {
-  const resp = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  return (await resp.json()) as { ok: boolean; result?: T; description?: string };
-}
-
-export async function createStarsInvoiceLink(
-  botToken: string,
-  packageId: StarsPackage["id"],
-  userId?: string | number
-): Promise<string> {
-  const pkg = SERVER_STARS_PACKAGES[packageId];
-  if (!pkg) {
-    throw new Error("Выбран неизвестный пакет Telegram Stars.");
+function getAiClient(env: Env): GoogleGenAI {
+  if (!env.GEMINI_API_KEY) {
+    throw new Error("Секрет GEMINI_API_KEY не настроен в переменных Cloudflare Worker.");
   }
-
-  const payload = JSON.stringify({
-    pkg: pkg.id,
-    uid: userId ? String(userId) : "guest",
-    ts: Date.now(),
-  });
-
-  const result = await callTelegramBotApi<string>(botToken, "createInvoiceLink", {
-    title: pkg.title,
-    description: pkg.description,
-    payload,
-    provider_token: "",
-    currency: "XTR",
-    prices: [{ label: pkg.title, amount: pkg.starsAmount }],
-  });
-
-  if (!result.ok || !result.result) {
-    throw new Error(result.description || "Не удалось создать счёт Telegram Stars.");
-  }
-  return result.result;
-}
-
-export interface TelegramWebhookUpdate {
-  pre_checkout_query?: {
-    id: string;
-    from: { id: number; first_name?: string; username?: string };
-    currency: string;
-    total_amount: number;
-    invoice_payload: string;
-  };
-  message?: {
-    message_id: number;
-    chat: { id: number };
-    from?: { id: number; first_name?: string; username?: string };
-    text?: string;
-    successful_payment?: {
-      currency: string;
-      total_amount: number;
-      invoice_payload: string;
-      telegram_payment_charge_id: string;
-    };
-  };
-  callback_query?: {
-    id: string;
-    from: { id: number; first_name?: string; username?: string };
-    message?: { chat: { id: number } };
-    data?: string;
-  };
-}
-
-export async function handleTelegramWebhookUpdate(
-  update: TelegramWebhookUpdate,
-  opts: {
-    botToken: string;
-    webAppUrl?: string;
-    generateQuickReply: (prompt: string) => Promise<{ text: string; modelLabel: string }>;
-  }
-): Promise<{ handled: boolean; paymentRecorded?: { userId: number; packageId: string; stars: number; chargeId: string } }> {
-  const { botToken, webAppUrl, generateQuickReply } = opts;
-
-  // 1. Pre-checkout validation for Telegram Stars (XTR)
-  if (update.pre_checkout_query) {
-    const query = update.pre_checkout_query;
-    let isValid = false;
-    try {
-      const parsed = JSON.parse(query.invoice_payload) as { pkg?: StarsPackage["id"] };
-      const pkg = parsed.pkg ? SERVER_STARS_PACKAGES[parsed.pkg] : undefined;
-      isValid = Boolean(pkg && query.currency === "XTR" && query.total_amount === pkg.starsAmount);
-    } catch {
-      isValid = false;
-    }
-
-    await callTelegramBotApi(botToken, "answerPreCheckoutQuery", {
-      pre_checkout_query_id: query.id,
-      ok: isValid,
-      ...(isValid ? {} : { error_message: "Пакет оплаты не найден или сумма изменилась." }),
-    });
-    return { handled: true };
-  }
-
-  // 2. Successful payment in Telegram Stars
-  if (update.message?.successful_payment) {
-    const payment = update.message.successful_payment;
-    const chatId = update.message.chat.id;
-    let packageId = "pack_start";
-    let title = "Пакет iField ONE";
-    try {
-      const parsed = JSON.parse(payment.invoice_payload) as { pkg?: StarsPackage["id"] };
-      if (parsed.pkg && SERVER_STARS_PACKAGES[parsed.pkg]) {
-        packageId = parsed.pkg;
-        title = SERVER_STARS_PACKAGES[parsed.pkg].title;
-      }
-    } catch {
-      // keep fallback
-    }
-
-    await callTelegramBotApi(botToken, "sendMessage", {
-      chat_id: chatId,
-      text: `Оплата принята: ${title} (${payment.total_amount} ⭐).\nID транзакции: ${payment.telegram_payment_charge_id}\nБаланс обновлён — можете продолжать работу в iField ONE.`,
-    });
-
-    return {
-      handled: true,
-      paymentRecorded: {
-        userId: update.message.from?.id ?? chatId,
-        packageId,
-        stars: payment.total_amount,
-        chargeId: payment.telegram_payment_charge_id,
+  return new GoogleGenAI({
+    apiKey: env.GEMINI_API_KEY,
+    httpOptions: {
+      headers: {
+        "User-Agent": "aistudio-build",
       },
-    };
+    },
+  });
+}
+
+function calcCostUsd(adapterId: AdapterId, inputTokens: number, outputTokens: number): number {
+  const adapter = ADAPTER_REGISTRY[adapterId] ?? ADAPTER_REGISTRY["adapter-hydrogen-core"];
+  const inCost = (inputTokens / 1_000_000) * adapter.costPer1MTokensIn;
+  const outCost = (outputTokens / 1_000_000) * adapter.costPer1MTokensOut;
+  return Number((inCost + outCost).toFixed(6));
+}
+
+function sanitizeSvg(rawSvg: string): string {
+  const cleaned = rawSvg
+    .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, "")
+    .replace(/\son[a-z]+\s*=\s*(['"])[\s\S]*?\1/gi, "")
+    .replace(/javascript:/gi, "");
+  if (cleaned.includes("<svg")) {
+    return cleaned;
   }
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#064e3b"/><stop offset="100%" stop-color="#0f172a"/></linearGradient></defs><rect width="800" height="500" fill="url(#g)"/><circle cx="400" cy="250" r="120" fill="none" stroke="#10b981" stroke-width="2" opacity="0.6"/></svg>`;
+}
 
-  // 3. Inline callback to send Stars invoice directly in chat
-  if (update.callback_query?.data?.startsWith("buy_stars:")) {
-    const pkgId = update.callback_query.data.replace("buy_stars:", "") as StarsPackage["id"];
-    const pkg = SERVER_STARS_PACKAGES[pkgId];
-    const chatId = update.callback_query.message?.chat.id ?? update.callback_query.from.id;
+function extractHtmlBlock(markdownText: string): string | null {
+  const htmlMatch = markdownText.match(/```html\s*([\s\S]*?)```/i);
+  return htmlMatch?.[1]?.trim() || null;
+}
 
-    await callTelegramBotApi(botToken, "answerCallbackQuery", {
-      callback_query_id: update.callback_query.id,
-    });
+function stripCodeBlockForSummary(markdownText: string): string {
+  return markdownText.replace(/```html\s*[\s\S]*?```/gi, "").trim();
+}
 
-    if (pkg) {
-      await callTelegramBotApi(botToken, "sendInvoice", {
-        chat_id: chatId,
-        title: pkg.title,
-        description: pkg.description,
-        payload: JSON.stringify({ pkg: pkg.id, uid: String(chatId), ts: Date.now() }),
-        provider_token: "",
-        currency: "XTR",
-        prices: [{ label: pkg.title, amount: pkg.starsAmount }],
-      });
-    }
-    return { handled: true };
-  }
+function jsonResponse(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8" },
+  });
+}
 
-  // 4. Bot commands & direct AI prompts
-  const text = update.message?.text?.trim();
-  const chatId = update.message?.chat.id;
-  if (!text || !chatId) return { handled: false };
+async function buildRoutePlan(ai: GoogleGenAI, body: RouteRequestBody): Promise<RoutePlan> {
+  const prompt = body.prompt.trim();
+  const mode: ServiceMode = body.mode ?? "auto";
+  const priority: RoutingPriority = body.priority ?? "balanced";
 
-  if (text === "/start") {
-    const keyboard: Array<Array<Record<string, unknown>>> = [];
-    if (webAppUrl) {
-      keyboard.push([{ text: "Открыть iField ONE", web_app: { url: webAppUrl } }]);
-    }
-    keyboard.push([
-      { text: "Старт · 50 ⭐", callback_data: "buy_stars:pack_start" },
-      { text: "Студия · 150 ⭐", callback_data: "buy_stars:pack_studio" },
-    ]);
-    keyboard.push([{ text: "Pro 30 дней · 300 ⭐", callback_data: "buy_stars:pack_pro_month" }]);
+  const classifierPrompt = [
+    `Проанализируй пользовательский запрос для умного ИИ-маршрутизатора iField ONE.`,
+    `Выбранный режим интерфейса: ${mode}.`,
+    `Приоритет пользователя: ${priority}.`,
+    `Запрос пользователя: """${prompt}"""`,
+    `Определи detectedIntent, complexity, useMultiAgent, useSearchGrounding, recommendedAdapterId, reasoning (на русском), estimatedOutputTokens.`,
+  ].join("\n");
 
-    await callTelegramBotApi(botToken, "sendMessage", {
-      chat_id: chatId,
-      text: "iField ONE — One interface. Many intelligences. One result.\n\nНапишите задачу прямо в чат или откройте мини-приложение для игр, музыки, графики и прозрачной маршрутизации.\n\nКоманда /stars — пополнение баланса звёздами Telegram.",
-      reply_markup: { inline_keyboard: keyboard },
-    });
-    return { handled: true };
-  }
-
-  if (text === "/stars" || text === "/buy") {
-    await callTelegramBotApi(botToken, "sendMessage", {
-      chat_id: chatId,
-      text: "Выберите пакет использования iField ONE для оплаты звёздами Telegram (XTR):",
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "Пакет «Старт» (+500K токенов) — 50 ⭐", callback_data: "buy_stars:pack_start" }],
-          [{ text: "Пакет «Студия» (+2M токенов) — 150 ⭐", callback_data: "buy_stars:pack_studio" }],
-          [{ text: "Тариф «Pro 30 дней» — 300 ⭐", callback_data: "buy_stars:pack_pro_month" }],
+  const response = await ai.models.generateContent({
+    model: "gemini-3.1-flash-lite",
+    contents: classifierPrompt,
+    config: {
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          detectedIntent: {
+            type: Type.STRING,
+            enum: ["chat", "code", "game", "music", "visual", "research"],
+          },
+          complexity: {
+            type: Type.STRING,
+            enum: ["simple", "standard", "complex"],
+          },
+          useMultiAgent: { type: Type.BOOLEAN },
+          useSearchGrounding: { type: Type.BOOLEAN },
+          recommendedAdapterId: {
+            type: Type.STRING,
+            enum: [
+              "adapter-flash-lite",
+              "adapter-hydrogen-core",
+              "adapter-hydrogen-deep",
+              "adapter-multi-agent",
+            ],
+          },
+          reasoning: { type: Type.STRING },
+          estimatedOutputTokens: { type: Type.INTEGER },
+        },
+        required: [
+          "detectedIntent",
+          "complexity",
+          "useMultiAgent",
+          "useSearchGrounding",
+          "recommendedAdapterId",
+          "reasoning",
+          "estimatedOutputTokens",
         ],
       },
-    });
-    return { handled: true };
-  }
-
-  // Forward regular chat prompt to AI Core
-  const reply = await generateQuickReply(text);
-  await callTelegramBotApi(botToken, "sendMessage", {
-    chat_id: chatId,
-    text: `${reply.text}\n\n—\nМодель: ${reply.modelLabel}`,
+    },
   });
-  return { handled: true };
-}
 
-export async function resolveWebhookSecret(botToken: string, explicitSecret?: string): Promise<string> {
-  if (explicitSecret && explicitSecret.trim()) {
-    return explicitSecret.trim();
+  const parsed = JSON.parse(response.text || "{}") as {
+    detectedIntent: DetectedIntent;
+    complexity: "simple" | "standard" | "complex";
+    useMultiAgent: boolean;
+    useSearchGrounding: boolean;
+    recommendedAdapterId: AdapterId;
+    reasoning: string;
+    estimatedOutputTokens: number;
+  };
+
+  let detectedIntent: DetectedIntent = parsed.detectedIntent || "chat";
+  if (mode === "music") detectedIntent = "music";
+  if (mode === "visual") detectedIntent = "visual";
+  if (mode === "research") detectedIntent = "research";
+  if (mode === "code" && detectedIntent !== "game") detectedIntent = "code";
+
+  let useSearchGrounding = Boolean(parsed.useSearchGrounding);
+  if (mode === "research") useSearchGrounding = true;
+  if (priority === "privacy") useSearchGrounding = false;
+
+  let recommendedAdapterId: AdapterId = parsed.recommendedAdapterId || "adapter-hydrogen-core";
+  if (priority === "quality" && recommendedAdapterId === "adapter-flash-lite") {
+    recommendedAdapterId = "adapter-hydrogen-core";
   }
-  const encoder = new TextEncoder();
-  const key = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode(botToken),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
+
+  const activeAdapterId: AdapterId = body.manualAdapterId ?? recommendedAdapterId;
+  const useMultiAgent =
+    activeAdapterId === "adapter-multi-agent" ||
+    (body.manualAdapterId == null && (parsed.useMultiAgent || detectedIntent === "game"));
+
+  const pipelineSteps: ModuleId[] = ["brain"];
+  if (useSearchGrounding) pipelineSteps.push("research");
+  pipelineSteps.push("creator");
+  if (body.enableValidator !== false && (useMultiAgent || parsed.complexity !== "simple")) {
+    pipelineSteps.push("validator");
+  }
+  if (body.enableMemory !== false) {
+    pipelineSteps.push("memory");
+  }
+
+  const estimatedInputTokens = Math.max(180, Math.round(prompt.length * 1.4) + 220);
+  const estimatedOutputTokens = Math.min(4000, Math.max(250, parsed.estimatedOutputTokens || 900));
+  const multiplier = useMultiAgent ? 1.85 : 1;
+  const estimatedCostUsd = Number(
+    (calcCostUsd(activeAdapterId, estimatedInputTokens, estimatedOutputTokens) * multiplier).toFixed(6)
   );
-  const sig = await crypto.subtle.sign("HMAC", key, encoder.encode("ifield-one-webhook-v1"));
-  return Array.from(new Uint8Array(sig))
-    .slice(0, 16)
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
+
+  const adapterInfo = ADAPTER_REGISTRY[activeAdapterId];
+  const finalReasoning = body.manualAdapterId
+    ? `Выбран вручную: ${adapterInfo.displayName}. Рекомендация Brain: ${parsed.reasoning}`
+    : parsed.reasoning;
+
+  return {
+    detectedIntent,
+    complexity: parsed.complexity || "standard",
+    useMultiAgent,
+    useSearchGrounding,
+    recommendedAdapterId,
+    activeAdapterId,
+    modelDisplayName: adapterInfo.displayName,
+    reasoning: finalReasoning,
+    estimatedInputTokens,
+    estimatedOutputTokens,
+    estimatedCostUsd,
+    estimatedSeconds: useMultiAgent ? 9 : activeAdapterId === "adapter-flash-lite" ? 2 : 5,
+    pipelineSteps,
+  };
 }
 
-export async function registerTelegramWebhook(opts: {
-  botToken: string;
-  webhookUrl: string;
-  secretToken?: string;
-}): Promise<{ ok: boolean; description?: string }> {
-  return callTelegramBotApi(opts.botToken, "setWebhook", {
-    url: opts.webhookUrl,
-    ...(opts.secretToken ? { secret_token: opts.secretToken } : {}),
-    allowed_updates: ["message", "callback_query", "pre_checkout_query"],
-  });
-}
+export default {
+  async fetch(request: Request, env: Env, ctx?: WorkerExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
 
-export async function ensureTelegramWebhookAuto(opts: {
-  botToken: string;
-  originUrl: string;
-  explicitSecret?: string;
-}): Promise<boolean> {
-  try {
-    const cleanOrigin = opts.originUrl.replace(/\/$/, "");
-    if (!cleanOrigin.startsWith("https://")) return false;
-    const parsed = new URL(cleanOrigin);
-    if (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1") return false;
-
-    const webhookUrl = `${cleanOrigin}/api/telegram/webhook`;
-    const secretToken = await resolveWebhookSecret(opts.botToken, opts.explicitSecret);
-    const res = await registerTelegramWebhook({
-      botToken: opts.botToken,
-      webhookUrl,
-      secretToken,
-    });
-    return Boolean(res.ok);
-  } catch {
-    return false;
-  }
-}
-
-export async function getTelegramDiagnosticStatus(botToken: string): Promise<{
-  ok: boolean;
-  webhookUrl?: string;
-  pendingUpdateCount?: number;
-  lastErrorMessage?: string;
-  description?: string;
-}> {
-  try {
-    const info = await callTelegramBotApi<{
-      url?: string;
-      pending_update_count?: number;
-      last_error_message?: string;
-    }>(botToken, "getWebhookInfo", {});
-    if (!info.ok || !info.result) {
-      return { ok: false, description: info.description || "Не удалось получить статус webhook." };
+    // Автоматическая привязка webhook и secret_token при первом обращении к Worker (кэшируем только при ok: true)
+    const targetOrigin = (env.WEBAPP_URL || url.origin).replace(/\/$/, "");
+    if (
+      env.TELEGRAM_BOT_TOKEN &&
+      url.pathname !== "/api/telegram/webhook" &&
+      syncedWebhookOrigin !== targetOrigin
+    ) {
+      const syncTask = (async () => {
+        if (env.CACHE) {
+          const cached = await env.CACHE.get(`webhook_synced:${targetOrigin}`, "text");
+          if (cached === "1") {
+            syncedWebhookOrigin = targetOrigin;
+            return;
+          }
+        }
+        const ok = await ensureTelegramWebhookAuto({
+          botToken: env.TELEGRAM_BOT_TOKEN!,
+          originUrl: targetOrigin,
+          explicitSecret: env.TELEGRAM_WEBHOOK_SECRET,
+        });
+        if (ok) {
+          syncedWebhookOrigin = targetOrigin;
+          if (env.CACHE) {
+            await env.CACHE.put(`webhook_synced:${targetOrigin}`, "1", { expirationTtl: 86400 });
+          }
+        }
+      })();
+      if (ctx?.waitUntil) {
+        ctx.waitUntil(syncTask);
+      } else {
+        await syncTask;
+      }
     }
-    return {
-      ok: true,
-      webhookUrl: info.result.url || "",
-      pendingUpdateCount: info.result.pending_update_count ?? 0,
-      lastErrorMessage: info.result.last_error_message,
-    };
-  } catch (err) {
-    return { ok: false, description: err instanceof Error ? err.message : String(err) };
-  }
-}
+
+    if (url.pathname === "/api/health" && request.method === "GET") {
+      const checkTelegram = url.searchParams.get("checkTelegram") === "1";
+      const webhookStatus =
+        checkTelegram && env.TELEGRAM_BOT_TOKEN
+          ? await getTelegramDiagnosticStatus(env.TELEGRAM_BOT_TOKEN)
+          : undefined;
+      return jsonResponse({
+        ok: true,
+        runtime: "cloudflare-workers",
+        d1Connected: Boolean(env.DB),
+        kvConnected: Boolean(env.CACHE),
+        telegramConfigured: Boolean(env.TELEGRAM_BOT_TOKEN),
+        ...(webhookStatus ? { webhookStatus } : {}),
+        adapters: Object.values(ADAPTER_REGISTRY),
+      });
+    }
+
+    if (url.pathname === "/api/state" && request.method === "GET") {
+      try {
+        const userId = url.searchParams.get("userId") || "guest";
+        if (!env.DB) {
+          return jsonResponse({ storage: "local", history: [], memories: [], wallet: null });
+        }
+        const state = await loadUserStateD1(env.DB, userId);
+        return jsonResponse({ storage: "d1", ...state });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/memory" && request.method === "POST") {
+      try {
+        const body = (await request.json()) as {
+          id?: string;
+          userId?: string;
+          fact?: string;
+          category?: string;
+          enabled?: boolean;
+          createdAt?: string;
+        };
+        if (!body.fact) return jsonResponse({ error: "Отсутствует текст памяти." }, 400);
+        if (!env.DB) return jsonResponse({ ok: true, storage: "local" });
+        await ensureD1Schema(env.DB);
+        await env.DB
+          .prepare(
+            `INSERT OR REPLACE INTO user_memory (id, user_id, fact, category, enabled, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            body.id || `mem_${Date.now()}`,
+            body.userId || "guest",
+            body.fact,
+            body.category || "Предпочтения",
+            body.enabled === false ? 0 : 1,
+            body.createdAt || new Date().toISOString()
+          )
+          .run();
+        return jsonResponse({ ok: true, storage: "d1" });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/memory" && request.method === "PATCH") {
+      try {
+        const body = (await request.json()) as {
+          id?: string;
+          userId?: string;
+          enabled?: boolean;
+          fact?: string;
+          category?: string;
+        };
+        if (!body.id) return jsonResponse({ error: "Не указан ID записи." }, 400);
+        if (!env.DB) return jsonResponse({ ok: true, storage: "local" });
+        await ensureD1Schema(env.DB);
+        const userId = body.userId || "guest";
+        if (typeof body.fact === "string" && body.fact.trim()) {
+          await env.DB
+            .prepare(`UPDATE user_memory SET fact = ?, category = COALESCE(?, category) WHERE id = ? AND user_id = ?`)
+            .bind(body.fact.trim(), body.category || null, body.id, userId)
+            .run();
+        }
+        if (typeof body.enabled === "boolean") {
+          await env.DB
+            .prepare(`UPDATE user_memory SET enabled = ? WHERE id = ? AND user_id = ?`)
+            .bind(body.enabled ? 1 : 0, body.id, userId)
+            .run();
+        }
+        return jsonResponse({ ok: true, storage: "d1" });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/memory" && request.method === "DELETE") {
+      try {
+        const userId = url.searchParams.get("userId") || "guest";
+        const id = url.searchParams.get("id");
+        if (!env.DB) return jsonResponse({ ok: true, storage: "local" });
+        await ensureD1Schema(env.DB);
+        if (id) {
+          await env.DB
+            .prepare(`DELETE FROM user_memory WHERE id = ? AND user_id = ?`)
+            .bind(id, userId)
+            .run();
+        } else {
+          await env.DB.prepare(`DELETE FROM user_memory WHERE user_id = ?`).bind(userId).run();
+        }
+        return jsonResponse({ ok: true, storage: "d1" });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/route-plan" && request.method === "POST") {
+      try {
+        const body = (await request.json()) as RouteRequestBody;
+        if (!body?.prompt || !body.prompt.trim()) {
+          return jsonResponse({ error: "Введите текстовую задачу для маршрутизации." }, 400);
+        }
+        const cacheKey = env.CACHE
+          ? `route:${await hashCacheKey(`${body.mode || "auto"}|${body.priority || "balanced"}|${body.manualAdapterId || "auto"}|${body.enableValidator}|${body.prompt.trim()}`)}`
+          : null;
+        if (env.CACHE && cacheKey) {
+          const cachedPlan = (await env.CACHE.get(cacheKey, "json")) as RoutePlan | null;
+          if (cachedPlan) {
+            return jsonResponse({ plan: cachedPlan, cached: true });
+          }
+        }
+        const ai = getAiClient(env);
+        const plan = await buildRoutePlan(ai, body);
+        if (env.CACHE && cacheKey) {
+          const putPromise = env.CACHE.put(cacheKey, JSON.stringify(plan), { expirationTtl: 1800 });
+          if (ctx?.waitUntil) ctx.waitUntil(putPromise);
+          else await putPromise;
+        }
+        return jsonResponse({ plan });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/execute" && request.method === "POST") {
+      const { readable, writable } = new TransformStream();
+      const writer = writable.getWriter();
+      const encoder = new TextEncoder();
+
+      const sendEvent = async (event: string, data: unknown) => {
+        await writer.write(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+      };
+
+      (async () => {
+        const startedAt = Date.now();
+        let totalInputTokens = 0;
+        let totalOutputTokens = 0;
+        let totalCostUsd = 0;
+
+        try {
+          const body = (await request.json()) as RouteRequestBody;
+          if (!body?.prompt || !body.prompt.trim()) {
+            await sendEvent("error", { message: "Пустой запрос не может быть выполнен." });
+            return;
+          }
+
+          const ai = getAiClient(env);
+          const brainStart = Date.now();
+          const plan = body.plan ?? (await buildRoutePlan(ai, body));
+
+          const brainCost = calcCostUsd("adapter-flash-lite", 180, 120);
+          totalInputTokens += 180;
+          totalOutputTokens += 120;
+          totalCostUsd += brainCost;
+
+          await sendEvent("plan", { plan });
+          await sendEvent("step", {
+            module: "brain",
+            status: "done",
+            modelUsed: "Gemini 3.1 Flash Lite (Router)",
+            summary: `Намерение: ${plan.detectedIntent} · ${plan.modelDisplayName}`,
+            durationMs: Math.max(Date.now() - brainStart, 180),
+            costUsd: brainCost,
+            inputTokens: 180,
+            outputTokens: 120,
+          });
+
+          const memoryBlock =
+            body.memoryContext && body.memoryContext.length > 0
+              ? `\nРазрешённый контекст пользователя (AI Memory):\n- ${body.memoryContext.join("\n- ")}\n`
+              : "";
+
+          let researchNotes = "";
+          const sources: GroundingSource[] = [];
+
+          if (plan.pipelineSteps.includes("research")) {
+            await sendEvent("step", {
+              module: "research",
+              status: "running",
+              modelUsed: "Gemini 4 Hydrogen + Google Search",
+              summary: "Проверка фактов и поиск актуальных источников…",
+            });
+
+            const resStart = Date.now();
+            const searchResp = await ai.models.generateContent({
+              model: "gemini-4-hydrogen",
+              contents: `Найди актуальные и проверенные факты по запросу пользователя на русском языке.\nЗапрос: ${body.prompt}`,
+              config: {
+                tools: [{ googleSearch: {} }],
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              },
+            });
+
+            const resIn = searchResp.usageMetadata?.promptTokenCount ?? 260;
+            const resOut = searchResp.usageMetadata?.candidatesTokenCount ?? 320;
+            const resCost = calcCostUsd("adapter-hydrogen-core", resIn, resOut);
+            totalInputTokens += resIn;
+            totalOutputTokens += resOut;
+            totalCostUsd += resCost;
+            researchNotes = searchResp.text ?? "";
+
+            const chunks = searchResp.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+            const seenUris = new Set<string>();
+            for (const chunk of chunks) {
+              const web = chunk.web;
+              if (web?.uri && !seenUris.has(web.uri)) {
+                seenUris.add(web.uri);
+                sources.push({ title: web.title || web.uri, uri: web.uri });
+              }
+            }
+            if (sources.length > 0) {
+              await sendEvent("research_sources", { sources });
+            }
+            await sendEvent("step", {
+              module: "research",
+              status: "done",
+              modelUsed: "Gemini 4 Hydrogen + Search",
+              summary: sources.length > 0 ? `Проверено источников: ${sources.length}` : "Контекст проверен",
+              durationMs: Date.now() - resStart,
+              costUsd: resCost,
+              inputTokens: resIn,
+              outputTokens: resOut,
+            });
+          } else {
+            await sendEvent("step", {
+              module: "research",
+              status: "skipped",
+              summary: "Внешний поиск не требуется для этой задачи",
+            });
+          }
+
+          const creatorModelId =
+            plan.activeAdapterId === "adapter-flash-lite" ? "gemini-3.1-flash-lite" : "gemini-4-hydrogen";
+          const creatorLabel = ADAPTER_REGISTRY[plan.activeAdapterId].displayName;
+
+          await sendEvent("step", {
+            module: "creator",
+            status: "running",
+            modelUsed: creatorLabel,
+            summary: "Генерация результата…",
+          });
+
+          const creatorStart = Date.now();
+          let finalResponseText = "";
+          let creatorIn = 0;
+          let creatorOut = 0;
+          const savedArtifacts: Record<string, unknown> = {};
+
+          if (plan.detectedIntent === "music") {
+            const musicResp = await ai.models.generateContent({
+              model: "gemini-4-hydrogen",
+              contents: `Ты — AI Music Lab внутри iField ONE.\n${memoryBlock}\nСоздай песню, аранжировку и 4 аккорда (MIDI padNotes + bassNote) по запросу: "${body.prompt}".`,
+              config: {
+                thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+                responseMimeType: "application/json",
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    genre: { type: Type.STRING },
+                    bpm: { type: Type.INTEGER },
+                    musicalKey: { type: Type.STRING },
+                    vocalArrangement: { type: Type.STRING },
+                    productionNotes: { type: Type.STRING },
+                    lyrics: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          section: { type: Type.STRING },
+                          performer: { type: Type.STRING },
+                          lines: { type: Type.ARRAY, items: { type: Type.STRING } },
+                        },
+                        required: ["section", "performer", "lines"],
+                      },
+                    },
+                    chordProgression: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          name: { type: Type.STRING },
+                          padNotes: { type: Type.ARRAY, items: { type: Type.INTEGER } },
+                          bassNote: { type: Type.INTEGER },
+                        },
+                        required: ["name", "padNotes", "bassNote"],
+                      },
+                    },
+                  },
+                  required: [
+                    "title",
+                    "genre",
+                    "bpm",
+                    "musicalKey",
+                    "vocalArrangement",
+                    "productionNotes",
+                    "lyrics",
+                    "chordProgression",
+                  ],
+                },
+              },
+            });
+            creatorIn = musicResp.usageMetadata?.promptTokenCount ?? 450;
+            creatorOut = musicResp.usageMetadata?.candidatesTokenCount ?? 950;
+            const musicData = JSON.parse(musicResp.text || "{}");
+            savedArtifacts.musicArtifact = musicData;
+            finalResponseText = `Создан трек **«${musicData.title}»** (${musicData.genre}, ${musicData.bpm} BPM, ${musicData.musicalKey}).\n\nВокальная структура: ${musicData.vocalArrangement}.\n\n${musicData.productionNotes}`;
+            await sendEvent("creator_chunk", { text: finalResponseText });
+            await sendEvent("artifact", { type: "music_track", data: musicData });
+          } else if (plan.detectedIntent === "visual") {
+            const visualResp = await ai.models.generateContent({
+              model: "gemini-4-hydrogen",
+              contents: `Ты — AI Studio внутри iField ONE.\n${memoryBlock}\nСоздай title, artDirection, palette (4 HEX), studioPrompt и детализированный svgMarkup (<svg viewBox="0 0 800 500">...</svg>) по запросу: "${body.prompt}".`,
+              config: {
+                thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+                responseMimeType: "application/json",
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    artDirection: { type: Type.STRING },
+                    palette: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    studioPrompt: { type: Type.STRING },
+                    svgMarkup: { type: Type.STRING },
+                  },
+                  required: ["title", "artDirection", "palette", "studioPrompt", "svgMarkup"],
+                },
+              },
+            });
+            creatorIn = visualResp.usageMetadata?.promptTokenCount ?? 400;
+            creatorOut = visualResp.usageMetadata?.candidatesTokenCount ?? 1100;
+            const visualData = JSON.parse(visualResp.text || "{}");
+            visualData.svgMarkup = sanitizeSvg(visualData.svgMarkup || "");
+            savedArtifacts.visualArtifact = visualData;
+            finalResponseText = `Визуальная композиция **«${visualData.title}»** готова.\n\n${visualData.artDirection}`;
+            await sendEvent("creator_chunk", { text: finalResponseText });
+            await sendEvent("artifact", { type: "visual_svg", data: visualData });
+          } else {
+            const isCodeOrGame = plan.detectedIntent === "code" || plan.detectedIntent === "game";
+            const systemParts = [
+              `Ты — AI Creator, исполнительное ядро универсального сервиса iField ONE.`,
+              `Отвечай на языке пользователя чётко и по делу.`,
+              memoryBlock,
+              researchNotes ? `Проверенные данные AI Research:\n${researchNotes}\n` : "",
+              isCodeOrGame
+                ? `Дай краткое описание и ОДИН самодостаточный рабочий блок \`\`\`html ... \`\`\` с CSS и JS под iPhone (375px-430px) и десктоп.`
+                : `Дай точный, полезный ответ в Markdown.`,
+            ]
+              .filter(Boolean)
+              .join("\n");
+
+            const stream = await ai.models.generateContentStream({
+              model: creatorModelId,
+              contents: body.prompt,
+              config: {
+                systemInstruction: systemParts,
+                ...(creatorModelId === "gemini-4-hydrogen"
+                  ? {
+                      thinkingConfig: {
+                        thinkingLevel:
+                          plan.activeAdapterId === "adapter-hydrogen-deep" || plan.useMultiAgent
+                            ? ThinkingLevel.HIGH
+                            : ThinkingLevel.MEDIUM,
+                      },
+                    }
+                  : {}),
+              },
+            });
+
+            for await (const chunk of stream) {
+              const piece = chunk.text ?? "";
+              if (piece) {
+                finalResponseText += piece;
+                await sendEvent("creator_chunk", { text: finalResponseText });
+              }
+              if (chunk.usageMetadata) {
+                creatorIn = chunk.usageMetadata.promptTokenCount ?? creatorIn;
+                creatorOut = chunk.usageMetadata.candidatesTokenCount ?? creatorOut;
+              }
+            }
+
+            if (creatorIn === 0) creatorIn = plan.estimatedInputTokens;
+            if (creatorOut === 0) creatorOut = Math.max(120, Math.round(finalResponseText.length / 3.2));
+
+            const htmlCode = extractHtmlBlock(finalResponseText);
+            if (htmlCode) {
+              const codeObj = {
+                title: plan.detectedIntent === "game" ? "Интерактивная игра" : "Веб-приложение",
+                html: htmlCode,
+                mobileOptimized: true,
+              };
+              savedArtifacts.codeArtifact = codeObj;
+              await sendEvent("artifact", {
+                type: "code_app",
+                data: codeObj,
+              });
+              const summaryOnly = stripCodeBlockForSummary(finalResponseText);
+              if (summaryOnly) {
+                finalResponseText = summaryOnly;
+                await sendEvent("creator_chunk", { text: finalResponseText });
+              }
+            }
+          }
+
+          const creatorCost = calcCostUsd(plan.activeAdapterId, creatorIn, creatorOut);
+          totalInputTokens += creatorIn;
+          totalOutputTokens += creatorOut;
+          totalCostUsd += creatorCost;
+
+          await sendEvent("step", {
+            module: "creator",
+            status: "done",
+            modelUsed: creatorLabel,
+            summary: "Результат сформирован",
+            durationMs: Date.now() - creatorStart,
+            costUsd: creatorCost,
+            inputTokens: creatorIn,
+            outputTokens: creatorOut,
+          });
+
+          if (plan.pipelineSteps.includes("validator")) {
+            await sendEvent("step", {
+              module: "validator",
+              status: "running",
+              modelUsed: "Gemini 3.1 Flash Lite (Auditor)",
+              summary: "Проверка качества и мобильной адаптации…",
+            });
+            const valStart = Date.now();
+            const valResp = await ai.models.generateContent({
+              model: "gemini-3.1-flash-lite",
+              contents: `Ты — AI Validator. Задача: "${body.prompt}". Ответ: """${finalResponseText.slice(0, 2600)}""". Проведи 3 проверки и верни честный вердикт на русском.`,
+              config: {
+                responseMimeType: "application/json",
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    passed: { type: Type.BOOLEAN },
+                    scoreLabel: { type: Type.STRING },
+                    checks: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          label: { type: Type.STRING },
+                          ok: { type: Type.BOOLEAN },
+                          note: { type: Type.STRING },
+                        },
+                        required: ["label", "ok", "note"],
+                      },
+                    },
+                    refinedNote: { type: Type.STRING },
+                  },
+                  required: ["passed", "scoreLabel", "checks", "refinedNote"],
+                },
+              },
+            });
+            const valIn = valResp.usageMetadata?.promptTokenCount ?? 220;
+            const valOut = valResp.usageMetadata?.candidatesTokenCount ?? 180;
+            const valCost = calcCostUsd("adapter-flash-lite", valIn, valOut);
+            totalInputTokens += valIn;
+            totalOutputTokens += valOut;
+            totalCostUsd += valCost;
+            const report = JSON.parse(valResp.text || "{}");
+            savedArtifacts.validatorReport = report;
+            await sendEvent("validator_report", report);
+            await sendEvent("step", {
+              module: "validator",
+              status: "done",
+              modelUsed: "Gemini 3.1 Flash Lite (Auditor)",
+              summary: report.passed ? "Проверка пройдена" : "Есть рекомендации",
+              durationMs: Date.now() - valStart,
+              costUsd: valCost,
+              inputTokens: valIn,
+              outputTokens: valOut,
+            });
+          } else {
+            await sendEvent("step", {
+              module: "validator",
+              status: "skipped",
+              summary: "Быстрый режим без дополнительной проверки",
+            });
+          }
+
+          if (plan.pipelineSteps.includes("memory")) {
+            const memStart = Date.now();
+            const memResp = await ai.models.generateContent({
+              model: "gemini-3.1-flash-lite",
+              contents: `Извлеки ОДИН устойчивый факт о предпочтениях пользователя из запроса: "${body.prompt}", иначе shouldSave: false.`,
+              config: {
+                responseMimeType: "application/json",
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    shouldSave: { type: Type.BOOLEAN },
+                    fact: { type: Type.STRING },
+                    category: { type: Type.STRING },
+                  },
+                  required: ["shouldSave", "fact", "category"],
+                },
+              },
+            });
+            const memIn = memResp.usageMetadata?.promptTokenCount ?? 110;
+            const memOut = memResp.usageMetadata?.candidatesTokenCount ?? 60;
+            const memCost = calcCostUsd("adapter-flash-lite", memIn, memOut);
+            totalInputTokens += memIn;
+            totalOutputTokens += memOut;
+            totalCostUsd += memCost;
+            const memParsed = JSON.parse(memResp.text || "{}");
+            if (memParsed.shouldSave && memParsed.fact) {
+              await sendEvent("memory_suggestion", {
+                fact: memParsed.fact,
+                category: memParsed.category || "Предпочтения",
+              });
+            }
+            await sendEvent("step", {
+              module: "memory",
+              status: "done",
+              modelUsed: "Local Privacy Vault",
+              summary: memParsed.shouldSave ? "Предложен факт в память" : "Новых предпочтений не найдено",
+              durationMs: Date.now() - memStart,
+              costUsd: memCost,
+              inputTokens: memIn,
+              outputTokens: memOut,
+            });
+          } else {
+            await sendEvent("step", {
+              module: "memory",
+              status: "skipped",
+              summary: "Память отключена",
+            });
+          }
+
+          const finalDurationMs = Date.now() - startedAt;
+          const roundedCostUsd = Number(totalCostUsd.toFixed(6));
+
+          if (env.DB) {
+            await saveTaskRunD1(env.DB, body.userId || "guest", {
+              id: body.taskId || `task_${Date.now()}`,
+              prompt: body.prompt,
+              mode: body.mode || "auto",
+              plan,
+              responseText: finalResponseText,
+              sourcesJson: JSON.stringify(sources),
+              artifactsJson: JSON.stringify(savedArtifacts),
+              totalCostUsd: roundedCostUsd,
+              inputTokens: totalInputTokens,
+              outputTokens: totalOutputTokens,
+              durationMs: finalDurationMs,
+            }).catch(() => {});
+          }
+
+          await sendEvent("complete", {
+            totalCostUsd: roundedCostUsd,
+            totalInputTokens,
+            totalOutputTokens,
+            totalDurationMs: finalDurationMs,
+            modelSummary: plan.modelDisplayName,
+          });
+        } catch (err) {
+          await sendEvent("error", { message: err instanceof Error ? err.message : String(err) });
+        } finally {
+          await writer.close();
+        }
+      })();
+
+      return new Response(readable, {
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+        },
+      });
+    }
+
+    if (url.pathname === "/api/telegram/auth" && request.method === "POST") {
+      try {
+        const { initData } = (await request.json()) as { initData?: string };
+        const botToken = env.TELEGRAM_BOT_TOKEN || "";
+        if (!initData) {
+          return jsonResponse({ error: "Отсутствует initData Telegram." }, 400);
+        }
+        if (!botToken) {
+          return jsonResponse({ verified: false, guestMode: true });
+        }
+        const user = await verifyTelegramInitData(initData, botToken);
+        if (!user) {
+          return jsonResponse({ error: "Недействительная подпись Telegram initData." }, 401);
+        }
+        return jsonResponse({ verified: true, user });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/billing/create-stars-invoice" && request.method === "POST") {
+      try {
+        const { packageId, userId } = (await request.json()) as {
+          packageId?: "pack_start" | "pack_studio" | "pack_pro_month";
+          userId?: string | number;
+        };
+        const botToken = env.TELEGRAM_BOT_TOKEN || "";
+        if (!botToken) {
+          return jsonResponse(
+            { error: "Оплата Telegram Stars требует добавления TELEGRAM_BOT_TOKEN в Secrets Worker." },
+            400
+          );
+        }
+        if (!packageId) {
+          return jsonResponse({ error: "Не указан пакет оплаты." }, 400);
+        }
+        // Гарантируем, что webhook зарегистрирован до выдачи счёта (чтобы pre_checkout_query не отвалился)
+        const webhookOk = await ensureTelegramWebhookAuto({
+          botToken,
+          originUrl: targetOrigin,
+          explicitSecret: env.TELEGRAM_WEBHOOK_SECRET,
+        });
+        if (!webhookOk) {
+          return jsonResponse(
+            { error: "Не удалось синхронизировать webhook бота в Telegram. Проверьте TELEGRAM_BOT_TOKEN и повторите попытку." },
+            502
+          );
+        }
+        const invoiceUrl = await createStarsInvoiceLink(botToken, packageId, userId);
+        return jsonResponse({ invoiceUrl, webhookReady: true });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/telegram/webhook" && request.method === "POST") {
+      try {
+        const botToken = env.TELEGRAM_BOT_TOKEN || "";
+        if (!botToken) {
+          return jsonResponse({ error: "TELEGRAM_BOT_TOKEN не настроен." }, 500);
+        }
+        const expectedSecret = await resolveWebhookSecret(botToken, env.TELEGRAM_WEBHOOK_SECRET);
+        const incomingSecret = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
+        if (incomingSecret !== expectedSecret) {
+          return jsonResponse({ error: "Неверный секретный заголовок webhook." }, 403);
+        }
+        const update = (await request.json()) as TelegramWebhookUpdate;
+        const hookResult = await handleTelegramWebhookUpdate(update, {
+          botToken,
+          webAppUrl: env.WEBAPP_URL || url.origin,
+          generateQuickReply: async (promptText) => {
+            const ai = getAiClient(env);
+            const resp = await ai.models.generateContent({
+              model: "gemini-4-hydrogen",
+              contents: promptText,
+              config: {
+                systemInstruction: "Ты — ассистент iField ONE в Telegram. Отвечай кратко, по делу и на языке пользователя.",
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              },
+            });
+            return {
+              text: resp.text ?? "Не удалось сформировать ответ.",
+              modelLabel: "Gemini 4 Hydrogen",
+            };
+          },
+        });
+        if (hookResult.paymentRecorded && env.DB) {
+          await recordStarsPaymentD1(env.DB, {
+            chargeId: hookResult.paymentRecorded.chargeId,
+            userId: `tg_${hookResult.paymentRecorded.userId}`,
+            packageId: hookResult.paymentRecorded.packageId,
+            starsAmount: hookResult.paymentRecorded.stars,
+          }).catch(() => {});
+        }
+        return jsonResponse({ ok: true });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/telegram/set-webhook" && (request.method === "POST" || request.method === "GET")) {
+      try {
+        const botToken = env.TELEGRAM_BOT_TOKEN || "";
+        const webhookSecret = env.TELEGRAM_WEBHOOK_SECRET || "";
+        if (!botToken || !webhookSecret) {
+          return jsonResponse(
+            { error: "Задайте TELEGRAM_BOT_TOKEN и TELEGRAM_WEBHOOK_SECRET в Secrets Worker." },
+            400
+          );
+        }
+        const providedSecret = url.searchParams.get("secret") || request.headers.get("x-webhook-secret") || "";
+        if (providedSecret !== webhookSecret) {
+          return jsonResponse({ error: "Неверный секрет управления webhook." }, 403);
+        }
+        const baseUrl = env.WEBAPP_URL || url.origin;
+        const webhookUrl = `${baseUrl.replace(/\/$/, "")}/api/telegram/webhook`;
+        const result = await registerTelegramWebhook({
+          botToken,
+          webhookUrl,
+          secretToken: webhookSecret,
+        });
+        return jsonResponse({ ok: result.ok, webhookUrl, telegram: result });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+      }
+    }
+
+    // Serve built SPA static assets from dist/
+    if (env.ASSETS) {
+      return env.ASSETS.fetch(request);
+    }
+
+    return new Response("Not Found", { status: 404 });
+  },
+};
