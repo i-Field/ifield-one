@@ -20,7 +20,9 @@ import {
   type TelegramWebhookUpdate,
 } from "./server/telegram.ts";
 import {
+  consumeTokenCreditsD1,
   ensureD1Schema,
+  getUserWalletAndQuotaD1,
   hashCacheKey,
   loadUserStateD1,
   recordStarsPaymentD1,
@@ -30,6 +32,7 @@ import {
 } from "./server/d1Store.ts";
 
 let syncedWebhookOrigin: string | null = null;
+const ipRateWindow = new Map<string, { count: number; resetAt: number }>();
 
 export interface Env {
   GEMINI_API_KEY: string;
@@ -143,8 +146,58 @@ function stripCodeBlockForSummary(markdownText: string): string {
 function jsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json; charset=utf-8" },
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "X-Content-Type-Options": "nosniff",
+      "Cache-Control": "no-store",
+    },
   });
+}
+
+function checkIpRateLimit(request: Request, maxPerMinute = 30): boolean {
+  const ip = request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For") || "local";
+  const now = Date.now();
+  if (ipRateWindow.size > 500) {
+    ipRateWindow.clear();
+  }
+  const entry = ipRateWindow.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    ipRateWindow.set(ip, { count: 1, resetAt: now + 60_000 });
+    return true;
+  }
+  if (entry.count >= maxPerMinute) {
+    return false;
+  }
+  entry.count += 1;
+  return true;
+}
+
+async function resolveAuthorizedUser(
+  request: Request,
+  env: Env,
+  requestedUserId?: string | number | null
+): Promise<{ ok: true; userId: string } | { ok: false; status: number; error: string }> {
+  const initData = request.headers.get("X-Telegram-Init-Data")?.trim() || "";
+  const rawReqId = typeof requestedUserId === "number" ? String(requestedUserId) : (requestedUserId || "").trim();
+
+  if (initData) {
+    if (!env.TELEGRAM_BOT_TOKEN) {
+      return { ok: false, status: 503, error: "Сервер не настроен для проверки подписи Telegram." };
+    }
+    const verified = await verifyTelegramInitData(initData, env.TELEGRAM_BOT_TOKEN);
+    if (!verified) {
+      return { ok: false, status: 401, error: "Сессия Telegram устарела или не прошла проверку подписи." };
+    }
+    return { ok: true, userId: `tg_${verified.id}` };
+  }
+
+  if (rawReqId.startsWith("tg_")) {
+    return { ok: false, status: 401, error: "Для доступа к данным Telegram откройте приложение внутри Telegram Mini App." };
+  }
+
+  const safeGuest =
+    rawReqId && /^guest(?:_[a-zA-Z0-9_-]{3,40})?$/.test(rawReqId) ? rawReqId : "guest";
+  return { ok: true, userId: safeGuest };
 }
 
 async function buildRoutePlan(ai: GoogleGenAI, body: RouteRequestBody): Promise<RoutePlan> {
@@ -277,10 +330,24 @@ export default {
     const url = new URL(request.url);
 
     // Автоматическая привязка webhook и secret_token при первом обращении к Worker (кэшируем только при ok: true)
-    const targetOrigin = (env.WEBAPP_URL || url.origin).replace(/\/$/, "");
+    const rawEnvOrigin = env.WEBAPP_URL?.trim();
+    let targetOrigin = url.origin.replace(/\/$/, "");
+    if (
+      rawEnvOrigin &&
+      rawEnvOrigin.startsWith("https://") &&
+      !rawEnvOrigin.includes("t.me/") &&
+      !rawEnvOrigin.includes("telegram.me/")
+    ) {
+      try {
+        targetOrigin = new URL(rawEnvOrigin).origin.replace(/\/$/, "");
+      } catch {
+        // keep url.origin
+      }
+    }
     if (
       env.TELEGRAM_BOT_TOKEN &&
       url.pathname !== "/api/telegram/webhook" &&
+      url.pathname !== "/api/billing/create-stars-invoice" &&
       syncedWebhookOrigin !== targetOrigin
     ) {
       const syncTask = (async () => {
@@ -329,11 +396,12 @@ export default {
 
     if (url.pathname === "/api/state" && request.method === "GET") {
       try {
-        const userId = url.searchParams.get("userId") || "guest";
+        const auth = await resolveAuthorizedUser(request, env, url.searchParams.get("userId"));
+        if (!auth.ok) return jsonResponse({ error: auth.error }, auth.status);
         if (!env.DB) {
           return jsonResponse({ storage: "local", history: [], memories: [], wallet: null });
         }
-        const state = await loadUserStateD1(env.DB, userId);
+        const state = await loadUserStateD1(env.DB, auth.userId);
         return jsonResponse({ storage: "d1", ...state });
       } catch (err) {
         return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
@@ -350,7 +418,11 @@ export default {
           enabled?: boolean;
           createdAt?: string;
         };
-        if (!body.fact) return jsonResponse({ error: "Отсутствует текст памяти." }, 400);
+        const auth = await resolveAuthorizedUser(request, env, body.userId);
+        if (!auth.ok) return jsonResponse({ error: auth.error }, auth.status);
+        const cleanFact = typeof body.fact === "string" ? body.fact.trim() : "";
+        if (!cleanFact) return jsonResponse({ error: "Отсутствует текст памяти." }, 400);
+        if (cleanFact.length > 1000) return jsonResponse({ error: "Запись памяти слишком длинная (макс. 1000 символов)." }, 400);
         if (!env.DB) return jsonResponse({ ok: true, storage: "local" });
         await ensureD1Schema(env.DB);
         await env.DB
@@ -360,9 +432,9 @@ export default {
           )
           .bind(
             body.id || `mem_${Date.now()}`,
-            body.userId || "guest",
-            body.fact,
-            body.category || "Предпочтения",
+            auth.userId,
+            cleanFact,
+            (body.category || "Предпочтения").slice(0, 60),
             body.enabled === false ? 0 : 1,
             body.createdAt || new Date().toISOString()
           )
@@ -382,20 +454,24 @@ export default {
           fact?: string;
           category?: string;
         };
+        const auth = await resolveAuthorizedUser(request, env, body.userId);
+        if (!auth.ok) return jsonResponse({ error: auth.error }, auth.status);
         if (!body.id) return jsonResponse({ error: "Не указан ID записи." }, 400);
+        if (typeof body.fact === "string" && body.fact.trim().length > 1000) {
+          return jsonResponse({ error: "Запись памяти слишком длинная (макс. 1000 символов)." }, 400);
+        }
         if (!env.DB) return jsonResponse({ ok: true, storage: "local" });
         await ensureD1Schema(env.DB);
-        const userId = body.userId || "guest";
         if (typeof body.fact === "string" && body.fact.trim()) {
           await env.DB
             .prepare(`UPDATE user_memory SET fact = ?, category = COALESCE(?, category) WHERE id = ? AND user_id = ?`)
-            .bind(body.fact.trim(), body.category || null, body.id, userId)
+            .bind(body.fact.trim(), body.category || null, body.id, auth.userId)
             .run();
         }
         if (typeof body.enabled === "boolean") {
           await env.DB
             .prepare(`UPDATE user_memory SET enabled = ? WHERE id = ? AND user_id = ?`)
-            .bind(body.enabled ? 1 : 0, body.id, userId)
+            .bind(body.enabled ? 1 : 0, body.id, auth.userId)
             .run();
         }
         return jsonResponse({ ok: true, storage: "d1" });
@@ -406,17 +482,39 @@ export default {
 
     if (url.pathname === "/api/memory" && request.method === "DELETE") {
       try {
-        const userId = url.searchParams.get("userId") || "guest";
+        const auth = await resolveAuthorizedUser(request, env, url.searchParams.get("userId"));
+        if (!auth.ok) return jsonResponse({ error: auth.error }, auth.status);
         const id = url.searchParams.get("id");
         if (!env.DB) return jsonResponse({ ok: true, storage: "local" });
         await ensureD1Schema(env.DB);
         if (id) {
           await env.DB
             .prepare(`DELETE FROM user_memory WHERE id = ? AND user_id = ?`)
-            .bind(id, userId)
+            .bind(id, auth.userId)
             .run();
         } else {
-          await env.DB.prepare(`DELETE FROM user_memory WHERE user_id = ?`).bind(userId).run();
+          await env.DB.prepare(`DELETE FROM user_memory WHERE user_id = ?`).bind(auth.userId).run();
+        }
+        return jsonResponse({ ok: true, storage: "d1" });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/history" && request.method === "DELETE") {
+      try {
+        const auth = await resolveAuthorizedUser(request, env, url.searchParams.get("userId"));
+        if (!auth.ok) return jsonResponse({ error: auth.error }, auth.status);
+        const id = url.searchParams.get("id");
+        if (!env.DB) return jsonResponse({ ok: true, storage: "local" });
+        await ensureD1Schema(env.DB);
+        if (id) {
+          await env.DB
+            .prepare(`DELETE FROM task_runs WHERE id = ? AND user_id = ?`)
+            .bind(id, auth.userId)
+            .run();
+        } else {
+          await env.DB.prepare(`DELETE FROM task_runs WHERE user_id = ?`).bind(auth.userId).run();
         }
         return jsonResponse({ ok: true, storage: "d1" });
       } catch (err) {
@@ -426,9 +524,15 @@ export default {
 
     if (url.pathname === "/api/route-plan" && request.method === "POST") {
       try {
+        if (!checkIpRateLimit(request, 40)) {
+          return jsonResponse({ error: "Слишком много запросов. Подождите минуту и повторите." }, 429);
+        }
         const body = (await request.json()) as RouteRequestBody;
         if (!body?.prompt || !body.prompt.trim()) {
           return jsonResponse({ error: "Введите текстовую задачу для маршрутизации." }, 400);
+        }
+        if (body.prompt.length > 8000) {
+          return jsonResponse({ error: "Запрос превышает допустимую длину (8000 символов)." }, 400);
         }
         const cacheKey = env.CACHE
           ? `route:${await hashCacheKey(`${body.mode || "auto"}|${body.priority || "balanced"}|${body.manualAdapterId || "auto"}|${body.enableValidator}|${body.prompt.trim()}`)}`
@@ -442,7 +546,7 @@ export default {
         const ai = getAiClient(env);
         const plan = await buildRoutePlan(ai, body);
         if (env.CACHE && cacheKey) {
-          const putPromise = env.CACHE.put(cacheKey, JSON.stringify(plan), { expirationTtl: 1800 });
+          const putPromise = env.CACHE.put(cacheKey, JSON.stringify(plan), { expirationTtl: 21600 });
           if (ctx?.waitUntil) ctx.waitUntil(putPromise);
           else await putPromise;
         }
@@ -453,6 +557,43 @@ export default {
     }
 
     if (url.pathname === "/api/execute" && request.method === "POST") {
+      if (!checkIpRateLimit(request, 25)) {
+        return jsonResponse({ error: "Слишком много запусков за минуту. Подождите немного." }, 429);
+      }
+
+      let body: RouteRequestBody;
+      try {
+        body = (await request.json()) as RouteRequestBody;
+      } catch {
+        return jsonResponse({ error: "Некорректный JSON-запрос." }, 400);
+      }
+
+      if (!body?.prompt || typeof body.prompt !== "string" || !body.prompt.trim()) {
+        return jsonResponse({ error: "Пустой запрос не может быть выполнен." }, 400);
+      }
+      if (body.prompt.length > 8000) {
+        return jsonResponse({ error: "Запрос превышает допустимую длину (8000 символов)." }, 400);
+      }
+
+      const auth = await resolveAuthorizedUser(request, env, body.userId);
+      if (!auth.ok) {
+        return jsonResponse({ error: auth.error }, auth.status);
+      }
+
+      if (env.DB) {
+        const quota = await getUserWalletAndQuotaD1(env.DB, auth.userId);
+        if (!quota.allowed) {
+          return jsonResponse(
+            {
+              error: `Бесплатный дневной лимит (${quota.dailyLimit} задач) на сегодня исчерпан. Пополните баланс токенов или подключите Pro за Telegram Stars (от 50 ⭐).`,
+              code: "QUOTA_EXCEEDED",
+              wallet: quota,
+            },
+            402
+          );
+        }
+      }
+
       const { readable, writable } = new TransformStream();
       const writer = writable.getWriter();
       const encoder = new TextEncoder();
@@ -468,12 +609,6 @@ export default {
         let totalCostUsd = 0;
 
         try {
-          const body = (await request.json()) as RouteRequestBody;
-          if (!body?.prompt || !body.prompt.trim()) {
-            await sendEvent("error", { message: "Пустой запрос не может быть выполнен." });
-            return;
-          }
-
           const ai = getAiClient(env);
           const brainStart = Date.now();
           const plan = body.plan ?? (await buildRoutePlan(ai, body));
@@ -863,8 +998,9 @@ export default {
           const finalDurationMs = Date.now() - startedAt;
           const roundedCostUsd = Number(totalCostUsd.toFixed(6));
 
+          let updatedWallet = null;
           if (env.DB) {
-            await saveTaskRunD1(env.DB, body.userId || "guest", {
+            await saveTaskRunD1(env.DB, auth.userId, {
               id: body.taskId || `task_${Date.now()}`,
               prompt: body.prompt,
               mode: body.mode || "auto",
@@ -877,6 +1013,12 @@ export default {
               outputTokens: totalOutputTokens,
               durationMs: finalDurationMs,
             }).catch(() => {});
+
+            updatedWallet = await consumeTokenCreditsD1(
+              env.DB,
+              auth.userId,
+              totalInputTokens + totalOutputTokens
+            ).catch(() => null);
           }
 
           await sendEvent("complete", {
@@ -885,6 +1027,7 @@ export default {
             totalOutputTokens,
             totalDurationMs: finalDurationMs,
             modelSummary: plan.modelDisplayName,
+            ...(updatedWallet ? { wallet: updatedWallet } : {}),
           });
         } catch (err) {
           await sendEvent("error", { message: err instanceof Error ? err.message : String(err) });
@@ -898,6 +1041,7 @@ export default {
           "Content-Type": "text/event-stream; charset=utf-8",
           "Cache-Control": "no-cache, no-transform",
           Connection: "keep-alive",
+          "X-Content-Type-Options": "nosniff",
         },
       });
     }
@@ -938,19 +1082,28 @@ export default {
         if (!packageId) {
           return jsonResponse({ error: "Не указан пакет оплаты." }, 400);
         }
+        const auth = await resolveAuthorizedUser(
+          request,
+          env,
+          typeof userId === "number" ? `tg_${userId}` : userId
+        );
+        const invoiceOwnerId = auth.ok ? auth.userId.replace(/^tg_/, "") : String(userId ?? "guest");
         // Гарантируем, что webhook зарегистрирован до выдачи счёта (чтобы pre_checkout_query не отвалился)
-        const webhookOk = await ensureTelegramWebhookAuto({
-          botToken,
-          originUrl: targetOrigin,
-          explicitSecret: env.TELEGRAM_WEBHOOK_SECRET,
-        });
-        if (!webhookOk) {
-          return jsonResponse(
-            { error: "Не удалось синхронизировать webhook бота в Telegram. Проверьте TELEGRAM_BOT_TOKEN и повторите попытку." },
-            502
-          );
+        if (syncedWebhookOrigin !== targetOrigin) {
+          const webhookOk = await ensureTelegramWebhookAuto({
+            botToken,
+            originUrl: targetOrigin,
+            explicitSecret: env.TELEGRAM_WEBHOOK_SECRET,
+          });
+          if (!webhookOk) {
+            return jsonResponse(
+              { error: "Не удалось синхронизировать webhook бота в Telegram. Проверьте TELEGRAM_BOT_TOKEN и повторите попытку." },
+              502
+            );
+          }
+          syncedWebhookOrigin = targetOrigin;
         }
-        const invoiceUrl = await createStarsInvoiceLink(botToken, packageId, userId);
+        const invoiceUrl = await createStarsInvoiceLink(botToken, packageId, invoiceOwnerId);
         return jsonResponse({ invoiceUrl, webhookReady: true });
       } catch (err) {
         return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
@@ -971,7 +1124,7 @@ export default {
         const update = (await request.json()) as TelegramWebhookUpdate;
         const hookResult = await handleTelegramWebhookUpdate(update, {
           botToken,
-          webAppUrl: env.WEBAPP_URL || url.origin,
+          webAppUrl: targetOrigin,
           generateQuickReply: async (promptText) => {
             const ai = getAiClient(env);
             const resp = await ai.models.generateContent({
