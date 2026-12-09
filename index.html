@@ -17,5 +17,27 @@
   <body class="bg-[#070B12] text-slate-100 antialiased selection:bg-emerald-500/30 selection:text-emerald-100">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
+    <script>
+      if (window.location.hostname.endsWith("github.io")) {
+        document.documentElement.style.background = "#070B12";
+        document.body.style.cssText =
+          "margin:0;min-height:100vh;background:#070B12;color:#f1f5f9;font-family:'Plus Jakarta Sans',system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;";
+        var root = document.getElementById("root");
+        if (root) {
+          root.innerHTML =
+            '<main style="width:100%;max-width:460px;background:#0B121F;border:1px solid rgba(255,255,255,0.12);border-radius:20px;padding:28px 24px;box-shadow:0 24px 60px rgba(0,0,0,0.45);">' +
+            '<div style="font-size:12px;font-weight:600;color:#34d399;letter-spacing:0.04em;margin-bottom:8px;">iField ONE · AI Core</div>' +
+            '<h1 style="margin:0 0 10px;font-size:26px;line-height:1.2;font-weight:700;color:#ffffff;">One interface. Many intelligences. One result.</h1>' +
+            '<p style="margin:0 0 22px;font-size:14px;line-height:1.55;color:#94a3b8;">Живое приложение с AI Brain, Research, Creator, Validator, Memory, Cloudflare D1 и оплатой Telegram Stars работает на Cloudflare Workers.</p>' +
+            '<div style="display:flex;flex-direction:column;gap:10px;">' +
+            '<a href="https://ifield-one.qx420.workers.dev/" style="display:block;text-align:center;padding:13px 16px;border-radius:12px;background:#10b981;color:#020617;font-weight:700;font-size:14px;text-decoration:none;">Открыть приложение (Cloudflare Worker)</a>' +
+            '<a href="https://t.me/IField_ONE_bot/app" style="display:block;text-align:center;padding:13px 16px;border-radius:12px;background:#0ea5e9;color:#020617;font-weight:700;font-size:14px;text-decoration:none;">Открыть Mini App в Telegram</a>' +
+            '<a href="https://t.me/IField_ONE_bot" style="display:block;text-align:center;padding:12px 16px;border-radius:12px;background:#070B12;border:1px solid rgba(255,255,255,0.14);color:#e2e8f0;font-weight:600;font-size:13px;text-decoration:none;">Написать боту @IField_ONE_bot</a>' +
+            '<a href="https://github.com/i-Field/ifield-one" style="display:block;text-align:center;padding:10px 16px;border-radius:12px;color:#94a3b8;font-size:12px;text-decoration:none;">Репозиторий на GitHub</a>' +
+            "</div>" +
+            "</main>";
+        }
+      }
+    </script>
   </body>
 </html>
