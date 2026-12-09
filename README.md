@@ -1,10 +1,22 @@
-# ifield-one
-One interface. Many intelligences. One result. Универсальный ИИ-сервис с умной маршрутизацией моделей, командой агентов (Brain, Research, Creator, Validator, Memory) и прозрачной стоимостью.
 # iField ONE
 
 **One interface. Many intelligences. One result.**
 
 Универсальный ИИ-сервис с единым интерфейсом, умным маршрутизатором моделей, командой агентов и полной прозрачностью стоимости выполнения задач.
+
+### Живые ссылки проекта
+- **Веб-приложение (Cloudflare Worker + D1 + KV):** https://ifield-one.qx420.workers.dev/
+- **Telegram Mini App:** https://t.me/IField_ONE_bot/app
+- **Telegram-бот:** [@IField_ONE_bot](https://t.me/IField_ONE_bot)
+- **Визитка на GitHub Pages:** https://i-field.github.io/ifield-one/
+
+---
+
+## Идея проекта
+
+Пользователь пишет задачу обычными словами — без необходимости разбираться, какая нейросеть лучше для кода, музыки, поиска или анализа. **iField ONE** сам анализирует запрос, выбирает оптимальный адаптер модели (или команду агентов), показывает расчётную стоимость до старта и проверяет результат.
+
+---
 
 ## Архитектура Field Organic AI (5 модулей)
 
@@ -16,13 +28,56 @@ One interface. Many intelligences. One result. Универсальный ИИ-�
 | **AI Validator** | Проводит независимую проверку качества, логики и мобильной адаптации |
 | **AI Memory** | Хранит только явно разрешённый пользователем контекст локально с полным контролем удаления |
 
-## Деплой на Cloudflare Workers из GitHub (можно с iPhone)
+---
 
+## Прозрачность выбора и цены
+
+Перед и после выполнения задачи пользователь всегда видит:
+- какая модель или команда агентов выбрана;
+- почему именно она подходит под задачу;
+- оценку стоимости до запуска и фактический расход токенов и бюджета после выполнения.
+
+---
+
+## Технологический стек
+
+- **Интерфейс:** React, TypeScript, Tailwind CSS (Mobile-first для iPhone + полный десктопный режим)
+- **AI-ядро:** `@google/genai` (адаптерная архитектура маршрутизации)
+- **Локальный сервер разработки:** Express + Vite (`server.ts`)
+- **Продакшн-деплой:** Cloudflare Workers + Static Assets (`worker.ts`, `wrangler.toml`)
+- **Целевое расширение:** Cloudflare D1 (история и лимиты), KV (кэш маршрутов), R2 (файлы и медиа), Telegram Mini App
+
+---
+
+## Деплой на Cloudflare Workers из GitHub (можно с iPhone)
 
 1. Загрузите репозиторий на **GitHub**.
 2. В панели **Cloudflare Dashboard → Workers & Pages → Create → Import a repository** выберите репозиторий `ifield-one`.
 3. Укажите команды сборки:
    - **Build command:** `npm run build`
    - **Deploy command:** `npx wrangler deploy`
-4. В настройках Worker (**Settings → Variables and Secrets**) добавьте секрет `GEMINI_API_KEY`.
-5. Фронтенд из `dist/` и маршруты `/api/*` в `worker.ts` заработают на одном домене.
+4. В настройках Worker (**Settings → Variables and Secrets**) добавьте только 2 обязательных секрета:
+   - `GEMINI_API_KEY` — ваш ключ Gemini API.
+   - `TELEGRAM_BOT_TOKEN` — (опционально) токен бота от `@BotFather` для Telegram Mini App, ответов в боте и оплаты звёздами (`XTR`).
+5. **Подключение D1 и KV (в `Settings → Bindings` или в `wrangler.toml`):**
+   - **D1 Database:** имя привязки `DB` → ваша база `ifield-one-db` (таблицы истории, памяти и оплаты звёздами создадутся **автоматически** при первом запросе).
+   - **KV Namespace:** имя привязки `CACHE` → ваше хранилище `ifield-one-cache` (кэш маршрутов AI Brain и статуса webhook).
+6. **Автоматическая привязка webhook:** при первом открытии вашего сайта Worker сам привяжет `/api/telegram/webhook` и защитный `secret_token` (вычисленный криптографически из токена бота) — вводить токены или URL в браузер вручную не нужно.
+7. Готово — фронтенд из `dist/`, серверные маршруты `/api/*`, D1, KV, Telegram Mini App и оплата Telegram Stars работают на одном домене `*.workers.dev`.
+
+---
+
+## Локальный запуск
+
+```bash
+npm install
+cp .env.example .env
+# Добавьте GEMINI_API_KEY в .env
+npm run dev
+```
+
+Сборка фронтенда:
+
+```bash
+npm run build
+```
