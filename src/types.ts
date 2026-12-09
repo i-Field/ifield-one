@@ -167,4 +167,6 @@ export interface UserWallet {
   tokenCredits: number;
   isPro: boolean;
   proExpiresAt: string | null;
+  dailyUsed?: number;
+  dailyLimit?: number;
 }
