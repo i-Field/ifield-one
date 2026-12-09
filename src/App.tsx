@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowLeft,
   ArrowUp,
   Calculator,
   Check,
@@ -45,6 +46,7 @@ import { RoutingInspector } from "./components/RoutingInspector";
 import { ModulesAndRouterView } from "./components/ModulesAndRouterView";
 import { MemoryVaultView } from "./components/MemoryVaultView";
 import { ConfigAndEconomyView } from "./components/ConfigAndEconomyView";
+import { RecentHistoryList } from "./components/RecentHistoryList";
 
 type AppTab = "core" | "modules" | "memory" | "system";
 
@@ -171,10 +173,10 @@ export default function App() {
       .then((data) => {
         if (data?.storage === "d1") {
           setStorageBackend("d1");
-          if (Array.isArray(data.history) && data.history.length > 0) {
+          if (Array.isArray(data.history)) {
             setHistory(data.history as TaskRunRecord[]);
           }
-          if (Array.isArray(data.memories) && data.memories.length > 0) {
+          if (Array.isArray(data.memories)) {
             setMemories(data.memories as MemoryItem[]);
           }
           if (data.wallet) {
@@ -518,6 +520,74 @@ export default function App() {
     setTimeout(() => textareaRef.current?.focus(), 50);
   };
 
+  const handleBackNavigation = () => {
+    if (activeTab !== "core") {
+      setActiveTab("core");
+      return;
+    }
+    if (activeTaskId) {
+      if (abortRef.current) {
+        abortRef.current.abort();
+        abortRef.current = null;
+      }
+      setIsRunning(false);
+      setActiveTaskId(null);
+      setErrorBanner(null);
+    }
+  };
+
+  const handleDeleteHistoryItem = (id: string) => {
+    setHistory((prev) => prev.filter((item) => item.id !== id));
+    if (activeTaskId === id) {
+      setActiveTaskId(null);
+    }
+    void fetch(
+      `/api/history?userId=${encodeURIComponent(currentUserId)}&id=${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    ).catch(() => {});
+  };
+
+  const handleClearHistory = () => {
+    setHistory([]);
+    setActiveTaskId(null);
+    void fetch(`/api/history?userId=${encodeURIComponent(currentUserId)}`, {
+      method: "DELETE",
+    }).catch(() => {});
+  };
+
+  useEffect(() => {
+    const backBtn = (
+      window as unknown as {
+        Telegram?: {
+          WebApp?: {
+            BackButton?: {
+              show?: () => void;
+              hide?: () => void;
+              onClick?: (cb: () => void) => void;
+              offClick?: (cb: () => void) => void;
+            };
+          };
+        };
+      }
+    ).Telegram?.WebApp?.BackButton;
+
+    if (!backBtn) return;
+
+    const shouldShowBack = activeTab !== "core" || activeTaskId !== null;
+    if (shouldShowBack) {
+      backBtn.show?.();
+    } else {
+      backBtn.hide?.();
+    }
+
+    const onBackClick = () => handleBackNavigation();
+    backBtn.onClick?.(onBackClick);
+    return () => {
+      backBtn.offClick?.(onBackClick);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, activeTaskId]);
+
   const handlePromptKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
@@ -798,39 +868,27 @@ export default function App() {
                 </div>
 
                 {/* Recent Tasks History */}
-                {history.length > 0 && (
-                  <div className="space-y-3 pt-2 border-t border-white/10">
-                    <div className="text-xs text-slate-400">Недавние результаты</div>
-                    <div className="divide-y divide-white/10 rounded-2xl border border-white/10 bg-[#0B121F] overflow-hidden">
-                      {history.slice(0, 5).map((item) => (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => setActiveTaskId(item.id)}
-                          className="w-full px-4 py-3.5 text-left hover:bg-white/[0.03] transition-colors flex items-center justify-between gap-4"
-                        >
-                          <div className="min-w-0">
-                            <div className="text-sm font-medium text-white truncate">
-                              {item.prompt}
-                            </div>
-                            <div className="text-xs text-slate-400 mt-0.5 flex items-center gap-2">
-                              <span>{item.plan.modelDisplayName}</span>
-                              <span aria-hidden="true">·</span>
-                              <span className="font-mono tabular-nums">
-                                ${item.totalCostUsd.toFixed(5)}
-                              </span>
-                            </div>
-                          </div>
-                          <span className="text-xs text-emerald-400 shrink-0">Открыть</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
+                <RecentHistoryList
+                  history={history}
+                  onSelectTask={(id) => setActiveTaskId(id)}
+                  onDeleteTask={handleDeleteHistoryItem}
+                  onClearHistory={handleClearHistory}
+                />
               </div>
             ) : (
               /* Active Execution & Result Workspace */
-              <div className="space-y-6">
+              <div className="space-y-5">
+                <div className="flex items-center justify-between gap-3">
+                  <button
+                    type="button"
+                    onClick={handleBackNavigation}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-xl border border-white/10 bg-[#0B121F] hover:border-white/25 text-xs font-medium text-slate-300 hover:text-white transition-colors"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    <span>Назад к задачам и истории</span>
+                  </button>
+                </div>
+
                 {/* Compact Composer Strip */}
                 <div className="rounded-2xl border border-white/10 bg-[#0D1420] p-3 sm:p-4 flex flex-col sm:flex-row gap-3 items-stretch sm:items-center">
                   <input
@@ -1014,6 +1072,7 @@ export default function App() {
 
         {activeTab === "modules" && (
           <ModulesAndRouterView
+            onBack={() => setActiveTab("core")}
             onTryPrompt={(sample) => {
               setPrompt(sample);
               setMode("code");
@@ -1026,6 +1085,7 @@ export default function App() {
           <MemoryVaultView
             memories={memories}
             memoryEnabled={config.enableMemory}
+            onBack={() => setActiveTab("core")}
             onToggleMemoryGlobal={(enabled) => handleUpdateConfig({ enableMemory: enabled })}
             onAddMemory={(fact, category) => {
               const newItem: MemoryItem = {
@@ -1089,6 +1149,7 @@ export default function App() {
             wallet={wallet}
             storageBackend={storageBackend}
             onPaymentSuccess={refreshUserState}
+            onBack={() => setActiveTab("core")}
           />
         )}
       </main>
