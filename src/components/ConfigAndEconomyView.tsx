@@ -59,9 +59,13 @@ export const ConfigAndEconomyView: React.FC<ConfigAndEconomyViewProps> = ({
     setBuyingPkgId(pkg.id);
     setStarsFeedback(null);
     try {
+      const tgWebApp = (window as unknown as { Telegram?: { WebApp?: TelegramWebAppApi } }).Telegram?.WebApp;
       const resp = await fetch("/api/billing/create-stars-invoice", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(tgWebApp?.initData ? { "X-Telegram-Init-Data": tgWebApp.initData } : {}),
+        },
         body: JSON.stringify({
           packageId: pkg.id,
           userId: telegramUser?.id ?? "guest",
@@ -72,7 +76,6 @@ export const ConfigAndEconomyView: React.FC<ConfigAndEconomyViewProps> = ({
         throw new Error(data.error || "Не удалось создать счёт Telegram Stars.");
       }
 
-      const tgWebApp = (window as unknown as { Telegram?: { WebApp?: TelegramWebAppApi } }).Telegram?.WebApp;
       const isInsideTelegramMiniApp = Boolean(tgWebApp?.initData && tgWebApp?.openInvoice);
 
       if (isInsideTelegramMiniApp && tgWebApp?.openInvoice) {
@@ -353,11 +356,26 @@ export const ConfigAndEconomyView: React.FC<ConfigAndEconomyViewProps> = ({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0 self-start sm:self-auto">
-            {wallet && wallet.tokenCredits > 0 && (
+            {wallet?.isPro ? (
+              <div className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-500/15 border border-emerald-400/40 text-xs font-medium text-emerald-300">
+                <span>Pro активен</span>
+                {wallet.proExpiresAt && (
+                  <span className="text-emerald-200/80 font-mono tabular-nums">
+                    до {new Date(wallet.proExpiresAt).toLocaleDateString("ru-RU")}
+                  </span>
+                )}
+              </div>
+            ) : wallet && wallet.tokenCredits > 0 ? (
               <div className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-400/30 text-xs font-mono text-emerald-300 tabular-nums">
                 <span>+{wallet.tokenCredits.toLocaleString("ru-RU")} ток.</span>
               </div>
-            )}
+            ) : wallet && typeof wallet.dailyLimit === "number" ? (
+              <div className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#070B12] border border-white/10 text-xs font-mono text-slate-300 tabular-nums">
+                <span>
+                  Лимит: {Math.max(0, wallet.dailyLimit - (wallet.dailyUsed ?? 0))}/{wallet.dailyLimit} сегодня
+                </span>
+              </div>
+            ) : null}
             <div className="inline-flex items-center gap-2 px-3 py-2 rounded-xl bg-[#070B12] border border-white/10 text-xs text-slate-300">
               <UserCheck className="w-4 h-4 text-emerald-400 shrink-0" />
               <span>
