@@ -67,6 +67,15 @@ export async function verifyTelegramInitData(
 
   if (computedHash !== hash) return null;
 
+  const authDateRaw = params.get("auth_date");
+  if (authDateRaw) {
+    const authTimestamp = Number(authDateRaw);
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (!Number.isFinite(authTimestamp) || nowSec - authTimestamp > 7 * 24 * 60 * 60) {
+      return null;
+    }
+  }
+
   const userJson = params.get("user");
   if (!userJson) return null;
   const parsed = JSON.parse(userJson) as {
