@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Check, ExternalLink, Layers, Loader2, Server, Sliders, Sprout, Star, UserCheck } from "lucide-react";
+import { ArrowLeft, Check, ExternalLink, Layers, Loader2, Server, Sliders, Sprout, Star, UserCheck } from "lucide-react";
 import {
   ADAPTER_CATALOG,
   ARCHITECTURE_STACK,
@@ -33,6 +33,7 @@ interface ConfigAndEconomyViewProps {
   wallet: UserWallet | null;
   storageBackend: "d1" | "local";
   onPaymentSuccess?: () => void;
+  onBack?: () => void;
 }
 
 export const ConfigAndEconomyView: React.FC<ConfigAndEconomyViewProps> = ({
@@ -44,6 +45,7 @@ export const ConfigAndEconomyView: React.FC<ConfigAndEconomyViewProps> = ({
   wallet,
   storageBackend,
   onPaymentSuccess,
+  onBack,
 }) => {
   const [buyingPkgId, setBuyingPkgId] = useState<StarsPackage["id"] | null>(null);
   const [artworkError, setArtworkError] = useState(false);
@@ -133,7 +135,17 @@ export const ConfigAndEconomyView: React.FC<ConfigAndEconomyViewProps> = ({
   ];
 
   return (
-    <div className="max-w-6xl mx-auto px-4 sm:px-6 py-8 space-y-10">
+    <div className="max-w-6xl mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-8 sm:space-y-10">
+      {onBack && (
+        <button
+          type="button"
+          onClick={onBack}
+          className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-xl border border-white/10 bg-[#0B121F] hover:border-white/25 text-xs font-medium text-slate-300 hover:text-white transition-colors"
+        >
+          <ArrowLeft className="w-3.5 h-3.5" />
+          <span>Назад в AI Core</span>
+        </button>
+      )}
       {/* Live Service Configurator + Vision Artwork */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
         <div className="lg:col-span-7 rounded-2xl border border-white/10 bg-[#0B121F] p-5 sm:p-6 space-y-6">
