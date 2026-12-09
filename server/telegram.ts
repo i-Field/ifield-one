@@ -113,7 +113,7 @@ export async function createStarsInvoiceLink(
   });
 
   const result = await callTelegramBotApi<string>(botToken, "createInvoiceLink", {
-    title: `iField ONE · ${pkg.title}`,
+    title: pkg.title,
     description: pkg.description,
     payload,
     provider_token: "",
@@ -165,6 +165,7 @@ export async function handleTelegramWebhookUpdate(
 ): Promise<{ handled: boolean; paymentRecorded?: { userId: number; packageId: string; stars: number; chargeId: string } }> {
   const { botToken, webAppUrl, generateQuickReply } = opts;
 
+  // 1. Pre-checkout validation for Telegram Stars (XTR)
   if (update.pre_checkout_query) {
     const query = update.pre_checkout_query;
     let isValid = false;
@@ -184,6 +185,7 @@ export async function handleTelegramWebhookUpdate(
     return { handled: true };
   }
 
+  // 2. Successful payment in Telegram Stars
   if (update.message?.successful_payment) {
     const payment = update.message.successful_payment;
     const chatId = update.message.chat.id;
@@ -215,6 +217,7 @@ export async function handleTelegramWebhookUpdate(
     };
   }
 
+  // 3. Inline callback to send Stars invoice directly in chat
   if (update.callback_query?.data?.startsWith("buy_stars:")) {
     const pkgId = update.callback_query.data.replace("buy_stars:", "") as StarsPackage["id"];
     const pkg = SERVER_STARS_PACKAGES[pkgId];
@@ -227,7 +230,7 @@ export async function handleTelegramWebhookUpdate(
     if (pkg) {
       await callTelegramBotApi(botToken, "sendInvoice", {
         chat_id: chatId,
-        title: `iField ONE · ${pkg.title}`,
+        title: pkg.title,
         description: pkg.description,
         payload: JSON.stringify({ pkg: pkg.id, uid: String(chatId), ts: Date.now() }),
         provider_token: "",
@@ -238,6 +241,7 @@ export async function handleTelegramWebhookUpdate(
     return { handled: true };
   }
 
+  // 4. Bot commands & direct AI prompts
   const text = update.message?.text?.trim();
   const chatId = update.message?.chat.id;
   if (!text || !chatId) return { handled: false };
@@ -276,12 +280,32 @@ export async function handleTelegramWebhookUpdate(
     return { handled: true };
   }
 
+  // Forward regular chat prompt to AI Core
   const reply = await generateQuickReply(text);
   await callTelegramBotApi(botToken, "sendMessage", {
     chat_id: chatId,
     text: `${reply.text}\n\n—\nМодель: ${reply.modelLabel}`,
   });
   return { handled: true };
+}
+
+export async function resolveWebhookSecret(botToken: string, explicitSecret?: string): Promise<string> {
+  if (explicitSecret && explicitSecret.trim()) {
+    return explicitSecret.trim();
+  }
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(botToken),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, encoder.encode("ifield-one-webhook-v1"));
+  return Array.from(new Uint8Array(sig))
+    .slice(0, 16)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
 }
 
 export async function registerTelegramWebhook(opts: {
@@ -294,4 +318,55 @@ export async function registerTelegramWebhook(opts: {
     ...(opts.secretToken ? { secret_token: opts.secretToken } : {}),
     allowed_updates: ["message", "callback_query", "pre_checkout_query"],
   });
+}
+
+export async function ensureTelegramWebhookAuto(opts: {
+  botToken: string;
+  originUrl: string;
+  explicitSecret?: string;
+}): Promise<boolean> {
+  try {
+    const cleanOrigin = opts.originUrl.replace(/\/$/, "");
+    if (!cleanOrigin.startsWith("https://")) return false;
+    const parsed = new URL(cleanOrigin);
+    if (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1") return false;
+
+    const webhookUrl = `${cleanOrigin}/api/telegram/webhook`;
+    const secretToken = await resolveWebhookSecret(opts.botToken, opts.explicitSecret);
+    const res = await registerTelegramWebhook({
+      botToken: opts.botToken,
+      webhookUrl,
+      secretToken,
+    });
+    return Boolean(res.ok);
+  } catch {
+    return false;
+  }
+}
+
+export async function getTelegramDiagnosticStatus(botToken: string): Promise<{
+  ok: boolean;
+  webhookUrl?: string;
+  pendingUpdateCount?: number;
+  lastErrorMessage?: string;
+  description?: string;
+}> {
+  try {
+    const info = await callTelegramBotApi<{
+      url?: string;
+      pending_update_count?: number;
+      last_error_message?: string;
+    }>(botToken, "getWebhookInfo", {});
+    if (!info.ok || !info.result) {
+      return { ok: false, description: info.description || "Не удалось получить статус webhook." };
+    }
+    return {
+      ok: true,
+      webhookUrl: info.result.url || "",
+      pendingUpdateCount: info.result.pending_update_count ?? 0,
+      lastErrorMessage: info.result.last_error_message,
+    };
+  } catch (err) {
+    return { ok: false, description: err instanceof Error ? err.message : String(err) };
+  }
 }
