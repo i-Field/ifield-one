@@ -108,9 +108,25 @@ export default function App() {
   const [isEstimating, setIsEstimating] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [quotaExceeded, setQuotaExceeded] = useState(false);
   const [telegramUser, setTelegramUser] = useState<TelegramUserProfile | null>(null);
   const [wallet, setWallet] = useState<UserWallet | null>(null);
   const [storageBackend, setStorageBackend] = useState<"d1" | "local">("local");
+
+  const getTelegramInitData = (): string => {
+    try {
+      return (
+        (window as unknown as { Telegram?: { WebApp?: { initData?: string } } }).Telegram?.WebApp?.initData || ""
+      );
+    } catch {
+      return "";
+    }
+  };
+
+  const getAuthHeaders = (extra: Record<string, string> = {}): Record<string, string> => {
+    const initData = getTelegramInitData();
+    return initData ? { ...extra, "X-Telegram-Init-Data": initData } : extra;
+  };
 
   const guestId = useMemo(() => {
     try {
@@ -124,7 +140,7 @@ export default function App() {
     }
   }, []);
 
-  const currentUserId = telegramUser ? `tg_${telegramUser.id}` : guestId;
+  const currentUserId = telegramUser?.verified ? `tg_${telegramUser.id}` : guestId;
 
   useEffect(() => {
     const tg = (
@@ -168,7 +184,9 @@ export default function App() {
   }, []);
 
   const refreshUserState = () => {
-    fetch(`/api/state?userId=${encodeURIComponent(currentUserId)}`)
+    fetch(`/api/state?userId=${encodeURIComponent(currentUserId)}`, {
+      headers: getAuthHeaders(),
+    })
       .then((r) => r.json())
       .then((data) => {
         if (data?.storage === "d1") {
@@ -291,6 +309,7 @@ export default function App() {
     abortRef.current = controller;
 
     setErrorBanner(null);
+    setQuotaExceeded(false);
     setPreviewPlan(null);
     setIsRunning(true);
     setActiveTab("core");
@@ -344,7 +363,7 @@ export default function App() {
 
       const execResp = await fetch("/api/execute", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           prompt: taskPrompt,
           mode: taskMode,
@@ -362,6 +381,12 @@ export default function App() {
 
       if (!execResp.ok || !execResp.body) {
         const errJson = await execResp.json().catch(() => ({}));
+        setHistory((prev) => prev.filter((item) => item.id !== taskId));
+        setActiveTaskId(null);
+        if (execResp.status === 402 || errJson.code === "QUOTA_EXCEEDED") {
+          setQuotaExceeded(true);
+          if (errJson.wallet) setWallet(errJson.wallet as UserWallet);
+        }
         throw new Error(errJson.error || "Сервер не вернул поток выполнения.");
       }
 
@@ -448,6 +473,9 @@ export default function App() {
                 totalDurationMs: payload.totalDurationMs ?? rec.totalDurationMs,
                 isComplete: true,
               }));
+              if (payload.wallet) {
+                setWallet(payload.wallet as UserWallet);
+              }
             } else if (eventType === "error") {
               updateTask((rec) => ({
                 ...rec,
@@ -483,7 +511,7 @@ export default function App() {
     );
     void fetch("/api/memory", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: getAuthHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ ...newItem, userId: currentUserId }),
     }).catch(() => {});
   };
@@ -517,6 +545,7 @@ export default function App() {
     setActiveTaskId(null);
     setPreviewPlan(null);
     setErrorBanner(null);
+    setQuotaExceeded(false);
     setTimeout(() => textareaRef.current?.focus(), 50);
   };
 
@@ -533,6 +562,7 @@ export default function App() {
       setIsRunning(false);
       setActiveTaskId(null);
       setErrorBanner(null);
+      setQuotaExceeded(false);
     }
   };
 
@@ -543,7 +573,7 @@ export default function App() {
     }
     void fetch(
       `/api/history?userId=${encodeURIComponent(currentUserId)}&id=${encodeURIComponent(id)}`,
-      { method: "DELETE" }
+      { method: "DELETE", headers: getAuthHeaders() }
     ).catch(() => {});
   };
 
@@ -552,6 +582,7 @@ export default function App() {
     setActiveTaskId(null);
     void fetch(`/api/history?userId=${encodeURIComponent(currentUserId)}`, {
       method: "DELETE",
+      headers: getAuthHeaders(),
     }).catch(() => {});
   };
 
@@ -747,6 +778,24 @@ export default function App() {
                                 : "Приватность"}
                         </strong>
                       </span>
+                      {wallet && (
+                        <>
+                          <span aria-hidden="true" className="text-slate-600">·</span>
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab("system")}
+                            className="text-emerald-300/90 hover:text-emerald-200 font-mono tabular-nums transition-colors"
+                          >
+                            {wallet.isPro
+                              ? "Pro"
+                              : wallet.tokenCredits > 0
+                                ? `+${wallet.tokenCredits.toLocaleString("ru-RU")} ток.`
+                                : typeof wallet.dailyLimit === "number"
+                                  ? `${Math.max(0, wallet.dailyLimit - (wallet.dailyUsed ?? 0))}/${wallet.dailyLimit} сегодня`
+                                  : ""}
+                          </button>
+                        </>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-2 justify-end">
@@ -830,16 +879,30 @@ export default function App() {
                 )}
 
                 {errorBanner && (
-                  <div className="rounded-xl border border-rose-500/40 bg-rose-950/30 px-4 py-3 text-sm text-rose-200 flex items-center justify-between gap-3">
+                  <div className="rounded-xl border border-rose-500/40 bg-rose-950/30 px-4 py-3 text-sm text-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <span>{errorBanner}</span>
-                    <button
-                      type="button"
-                      onClick={() => setErrorBanner(null)}
-                      className="text-rose-300 hover:text-white p-1"
-                      aria-label="Закрыть ошибку"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {quotaExceeded && (
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab("system")}
+                          className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold text-xs transition-colors"
+                        >
+                          Пополнить Stars (от 50 ⭐)
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setErrorBanner(null);
+                          setQuotaExceeded(false);
+                        }}
+                        className="text-rose-300 hover:text-white p-1"
+                        aria-label="Закрыть ошибку"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -1098,7 +1161,7 @@ export default function App() {
               setMemories((prev) => [newItem, ...prev]);
               void fetch("/api/memory", {
                 method: "POST",
-                headers: { "Content-Type": "application/json" },
+                headers: getAuthHeaders({ "Content-Type": "application/json" }),
                 body: JSON.stringify({ ...newItem, userId: currentUserId }),
               }).catch(() => {});
             }}
@@ -1108,7 +1171,7 @@ export default function App() {
               );
               void fetch("/api/memory", {
                 method: "PATCH",
-                headers: { "Content-Type": "application/json" },
+                headers: getAuthHeaders({ "Content-Type": "application/json" }),
                 body: JSON.stringify({ id, userId: currentUserId, fact, category }),
               }).catch(() => {});
             }}
@@ -1120,7 +1183,7 @@ export default function App() {
               );
               void fetch("/api/memory", {
                 method: "PATCH",
-                headers: { "Content-Type": "application/json" },
+                headers: getAuthHeaders({ "Content-Type": "application/json" }),
                 body: JSON.stringify({ id, userId: currentUserId, enabled: nextEnabled }),
               }).catch(() => {});
             }}
@@ -1128,12 +1191,14 @@ export default function App() {
               setMemories((prev) => prev.filter((m) => m.id !== id));
               void fetch(`/api/memory?userId=${encodeURIComponent(currentUserId)}&id=${encodeURIComponent(id)}`, {
                 method: "DELETE",
+                headers: getAuthHeaders(),
               }).catch(() => {});
             }}
             onClearAll={() => {
               setMemories([]);
               void fetch(`/api/memory?userId=${encodeURIComponent(currentUserId)}`, {
                 method: "DELETE",
+                headers: getAuthHeaders(),
               }).catch(() => {});
             }}
           />
