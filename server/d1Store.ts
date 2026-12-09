@@ -125,6 +125,83 @@ export async function saveTaskRunD1(
     .run();
 }
 
+export const FREE_DAILY_TASK_LIMIT = 15;
+
+export async function getUserWalletAndQuotaD1(
+  db: D1DatabaseMinimal,
+  userId: string
+): Promise<UserWallet & { allowed: boolean }> {
+  await ensureD1Schema(db);
+
+  const walletRow = await db
+    .prepare(`SELECT user_id, token_credits, is_pro, pro_expires_at FROM user_wallets WHERE user_id = ?`)
+    .bind(userId)
+    .first<{
+      user_id: string;
+      token_credits: number;
+      is_pro: number;
+      pro_expires_at: string | null;
+    }>();
+
+  const todayUtcPrefix = new Date().toISOString().slice(0, 10);
+  const countRow = await db
+    .prepare(`SELECT COUNT(*) AS cnt FROM task_runs WHERE user_id = ? AND created_at >= ?`)
+    .bind(userId, `${todayUtcPrefix}T00:00:00.000Z`)
+    .first<{ cnt: number }>();
+
+  const dailyUsed = Number(countRow?.cnt ?? 0);
+  const nowMs = Date.now();
+  const proExpiresMs = walletRow?.pro_expires_at ? Date.parse(walletRow.pro_expires_at) : NaN;
+  const isProActive = Boolean(
+    walletRow &&
+      walletRow.is_pro === 1 &&
+      (!walletRow.pro_expires_at || (Number.isFinite(proExpiresMs) && proExpiresMs > nowMs))
+  );
+  const tokenCredits = Math.max(0, Number(walletRow?.token_credits ?? 0));
+  const allowed = isProActive || tokenCredits > 0 || dailyUsed < FREE_DAILY_TASK_LIMIT;
+
+  return {
+    userId,
+    tokenCredits,
+    isPro: isProActive,
+    proExpiresAt: walletRow?.pro_expires_at ?? null,
+    dailyUsed,
+    dailyLimit: FREE_DAILY_TASK_LIMIT,
+    allowed,
+  };
+}
+
+export async function consumeTokenCreditsD1(
+  db: D1DatabaseMinimal,
+  userId: string,
+  spentTokens: number
+): Promise<UserWallet> {
+  await ensureD1Schema(db);
+  const current = await getUserWalletAndQuotaD1(db, userId);
+
+  if (!current.isPro && current.tokenCredits > 0 && spentTokens > 0) {
+    const deduct = Math.max(1, Math.round(spentTokens));
+    await db
+      .prepare(
+        `UPDATE user_wallets
+         SET token_credits = MAX(0, token_credits - ?), updated_at = ?
+         WHERE user_id = ?`
+      )
+      .bind(deduct, new Date().toISOString(), userId)
+      .run();
+  }
+
+  const updated = await getUserWalletAndQuotaD1(db, userId);
+  return {
+    userId: updated.userId,
+    tokenCredits: updated.tokenCredits,
+    isPro: updated.isPro,
+    proExpiresAt: updated.proExpiresAt,
+    dailyUsed: updated.dailyUsed,
+    dailyLimit: updated.dailyLimit,
+  };
+}
+
 export async function loadUserStateD1(
   db: D1DatabaseMinimal,
   userId: string
@@ -225,24 +302,15 @@ export async function loadUserStateD1(
     createdAt: m.created_at,
   }));
 
-  const walletRow = await db
-    .prepare(`SELECT user_id, token_credits, is_pro, pro_expires_at FROM user_wallets WHERE user_id = ?`)
-    .bind(userId)
-    .first<{
-      user_id: string;
-      token_credits: number;
-      is_pro: number;
-      pro_expires_at: string | null;
-    }>();
-
-  const wallet: UserWallet = walletRow
-    ? {
-        userId: walletRow.user_id,
-        tokenCredits: walletRow.token_credits,
-        isPro: walletRow.is_pro === 1,
-        proExpiresAt: walletRow.pro_expires_at,
-      }
-    : { userId, tokenCredits: 0, isPro: false, proExpiresAt: null };
+  const walletWithQuota = await getUserWalletAndQuotaD1(db, userId);
+  const wallet: UserWallet = {
+    userId: walletWithQuota.userId,
+    tokenCredits: walletWithQuota.tokenCredits,
+    isPro: walletWithQuota.isPro,
+    proExpiresAt: walletWithQuota.proExpiresAt,
+    dailyUsed: walletWithQuota.dailyUsed,
+    dailyLimit: walletWithQuota.dailyLimit,
+  };
 
   return { history, memories, wallet };
 }
