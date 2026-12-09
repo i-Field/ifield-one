@@ -11,6 +11,7 @@ import {
   Sliders,
   Sparkles,
   Sprout,
+  Square,
   X,
 } from "lucide-react";
 import {
@@ -164,7 +165,7 @@ export default function App() {
     }
   }, []);
 
-  useEffect(() => {
+  const refreshUserState = () => {
     fetch(`/api/state?userId=${encodeURIComponent(currentUserId)}`)
       .then((r) => r.json())
       .then((data) => {
@@ -186,6 +187,11 @@ export default function App() {
         }
       })
       .catch(() => {});
+  };
+
+  useEffect(() => {
+    refreshUserState();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentUserId]);
 
   const abortRef = useRef<AbortController | null>(null);
@@ -486,7 +492,25 @@ export default function App() {
     );
   };
 
+  const handleStopTask = () => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    setIsRunning(false);
+    if (activeTaskId) {
+      setHistory((prev) =>
+        prev.map((t) => (t.id === activeTaskId && !t.isComplete ? { ...t, isComplete: true } : t))
+      );
+    }
+  };
+
   const handleNewTask = () => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    setIsRunning(false);
     setActiveTab("core");
     setActiveTaskId(null);
     setPreviewPlan(null);
@@ -820,7 +844,7 @@ export default function App() {
                       }
                     }}
                     placeholder="Задайте новую задачу или уточнение…"
-                    className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#070B12] border border-white/10 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-400/60"
+                    className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#070B12] border border-white/10 text-base sm:text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-400/60"
                   />
                   <div className="flex items-center gap-2">
                     <select
@@ -834,19 +858,26 @@ export default function App() {
                         </option>
                       ))}
                     </select>
-                    <button
-                      type="button"
-                      onClick={() => handleRunTask()}
-                      disabled={!prompt.trim() || isRunning}
-                      className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[44px] rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-semibold text-xs transition-colors whitespace-nowrap shrink-0"
-                    >
-                      {isRunning ? (
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                      ) : (
+                    {isRunning ? (
+                      <button
+                        type="button"
+                        onClick={handleStopTask}
+                        className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[44px] rounded-xl bg-rose-500/20 border border-rose-400/40 hover:bg-rose-500/30 text-rose-200 font-semibold text-xs transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Square className="w-3.5 h-3.5 fill-current" />
+                        <span>Стоп</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => handleRunTask()}
+                        disabled={!prompt.trim()}
+                        className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[44px] rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-semibold text-xs transition-colors whitespace-nowrap shrink-0"
+                      >
                         <ArrowUp className="w-4 h-4" />
-                      )}
-                      <span>Запуск</span>
-                    </button>
+                        <span>Запуск</span>
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -1011,6 +1042,16 @@ export default function App() {
                 body: JSON.stringify({ ...newItem, userId: currentUserId }),
               }).catch(() => {});
             }}
+            onEditMemoryItem={(id, fact, category) => {
+              setMemories((prev) =>
+                prev.map((m) => (m.id === id ? { ...m, fact, category } : m))
+              );
+              void fetch("/api/memory", {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ id, userId: currentUserId, fact, category }),
+              }).catch(() => {});
+            }}
             onToggleMemoryItem={(id) => {
               const current = memories.find((m) => m.id === id);
               const nextEnabled = current ? !current.enabled : true;
@@ -1047,6 +1088,7 @@ export default function App() {
             telegramUser={telegramUser}
             wallet={wallet}
             storageBackend={storageBackend}
+            onPaymentSuccess={refreshUserState}
           />
         )}
       </main>
